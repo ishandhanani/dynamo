@@ -13,7 +13,7 @@ use std::{
     str::FromStr,
 };
 
-mod common;
+pub(crate) mod common;
 pub(crate) use common::build_preprocessed_routing_with_session_affinity_mode;
 pub use common::{PreprocessedRouting, build_preprocessed_routing};
 pub mod endpoint;

@@ -11,6 +11,7 @@ use crate::http::service::service_v2 as http_service;
 use dynamo_metrics::request::Metrics;
 
 use crate::discovery::ModelManager;
+use crate::frontend_input::{FrontendCore, Models};
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_frontend_protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
@@ -93,7 +94,7 @@ use prost::Message;
 /// gRPC service state - shares metrics with HTTP service for unified metrics collection
 pub struct State {
     metrics: Arc<Metrics>,
-    manager: Arc<ModelManager>,
+    models: Models,
 }
 
 #[derive(Default, Builder)]
@@ -120,20 +121,24 @@ impl State {
         self.metrics.clone()
     }
 
-    pub fn manager(&self) -> &ModelManager {
-        Arc::as_ref(&self.manager)
+    /// The models this service serves. Read-only: the owner of the service fills
+    /// the catalog through [`KserveService::model_manager`].
+    pub fn models(&self) -> &Models {
+        &self.models
     }
 
-    pub fn manager_clone(&self) -> Arc<ModelManager> {
-        self.manager.clone()
+    /// The catalog, for a test that plays the owner of the service.
+    #[cfg(test)]
+    pub(crate) fn manager(&self) -> &ModelManager {
+        self.models.catalog()
     }
 
     fn is_tensor_model(&self, model: &String) -> bool {
-        self.manager.list_tensor_models().contains(model)
+        self.models.list_tensor_models().contains(model)
     }
 
     fn is_completions_model(&self, model: &String) -> bool {
-        self.manager.list_completions_models().contains(model)
+        self.models.list_completions_models().contains(model)
     }
 }
 
@@ -142,9 +147,11 @@ impl StateBuilder {
         let config = self.build_internal()?;
 
         Ok(State {
-            manager: config
-                .manager
-                .unwrap_or_else(|| Arc::new(ModelManager::new())),
+            models: Models::new(
+                config
+                    .manager
+                    .unwrap_or_else(|| Arc::new(ModelManager::new())),
+            ),
             metrics: config
                 .metrics
                 .unwrap_or_else(|| Arc::new(Metrics::default())),
@@ -157,8 +164,11 @@ pub struct KserveService {
     // The state we share with every request handler
     state: Arc<State>,
 
-    // HTTP service for metrics endpoint
-    http_service: http_service::HttpService,
+    // The frontend state this service serves from
+    core: Arc<FrontendCore>,
+
+    // HTTP service for the metrics endpoint, when no frontend host serves it
+    http_service: Option<http_service::HttpService>,
 
     port: u16,
     host: String,
@@ -204,6 +214,13 @@ pub struct KserveServiceConfig {
 
     /// gRPC server tuning configuration.
     /// Default: GrpcTuningConfig::from_env() - reads from environment variables with fallback to defaults.
+    /// The frontend state this service serves from, when a frontend host owns it.
+    /// The host then serves the system routes, and this service does not read
+    /// `http_metrics_port`, `http_metrics_host`, `metrics_prefix`,
+    /// `http_cancel_token`, `runtime` or `namespace`.
+    #[builder(default = "None")]
+    core: Option<Arc<FrontendCore>>,
+
     #[builder(default = "GrpcTuningConfig::from_env()")]
     grpc_tuning: GrpcTuningConfig,
 }
@@ -221,12 +238,21 @@ impl KserveService {
         Arc::as_ref(&self.state)
     }
 
+    /// The catalog this service serves from. Its owner fills it: the host of a
+    /// frontend, or whoever built this service to run without one.
     pub fn model_manager(&self) -> &ModelManager {
-        self.state().manager()
+        self.core.catalog()
     }
 
-    pub fn http_service(&self) -> &http_service::HttpService {
-        &self.http_service
+    /// A shared handle to [`Self::model_manager`].
+    pub fn model_manager_clone(&self) -> Arc<ModelManager> {
+        self.core.catalog().clone()
+    }
+
+    /// The HTTP service that serves the system routes of a service that runs
+    /// without a frontend host. `None` when a host serves them.
+    pub fn http_service(&self) -> Option<&http_service::HttpService> {
+        self.http_service.as_ref()
     }
 
     pub async fn spawn(&self, cancel_token: CancellationToken) -> JoinHandle<Result<()>> {
@@ -281,9 +307,27 @@ impl KserveServiceConfigBuilder {
             "RL worker discovery is not supported by the KServe gRPC frontend"
         );
 
-        // Create HTTP service with only non-inference endpoints (metrics, health, models list)
-        // This provides the metrics endpoint, the shared metrics object, and the
-        // frontend load publisher.
+        // A frontend host owns the catalog, the metrics and the system routes, and
+        // serves those routes itself.
+        if let Some(core) = config.core {
+            let state = Arc::new(State {
+                models: core.models().clone(),
+                metrics: core.request_metrics().clone(),
+            });
+            return Ok(KserveService {
+                state,
+                core,
+                http_service: None,
+                port: config.port,
+                host: config.host,
+                request_template: config.request_template,
+                grpc_tuning: config.grpc_tuning,
+            });
+        }
+
+        // Without a host, create an HTTP service with only non-inference endpoints
+        // (metrics, health, models list). This provides the metrics endpoint, the
+        // shared metrics object, and the frontend load publisher.
         // With a runtime, attach the HTTP service's registry to the DRT tree,
         // as the HTTP frontend does, so OTLP exports the frontend families
         // that /metrics serves.
@@ -306,17 +350,17 @@ impl KserveServiceConfigBuilder {
             .enable_anthropic_endpoints(false)
             .build()?;
 
-        // Share the HTTP service's model manager and metrics object with gRPC state
-        let state = Arc::new(
-            State::builder()
-                .manager(http_service.state().manager_clone())
-                .metrics(http_service.state().metrics_clone())
-                .build()?,
-        );
+        // Share the HTTP service's model catalog and metrics object with gRPC state
+        let core = http_service.core().clone();
+        let state = Arc::new(State {
+            models: core.models().clone(),
+            metrics: core.request_metrics().clone(),
+        });
 
         Ok(KserveService {
             state,
-            http_service,
+            core,
+            http_service: Some(http_service),
             port: config.port,
             host: config.host,
             request_template: config.request_template,
@@ -684,7 +728,7 @@ impl GrpcInferenceService for KserveService {
         &self,
         request: Request<ModelMetadataRequest>,
     ) -> Result<Response<ModelMetadataResponse>, Status> {
-        let cards = self.state.manager().get_model_cards();
+        let cards = self.state.models().get_model_cards();
         let request_model_name = &request.into_inner().name;
         if let Some(card) = cards
             .into_iter()
@@ -819,7 +863,7 @@ impl GrpcInferenceService for KserveService {
         &self,
         request: Request<ModelConfigRequest>,
     ) -> Result<Response<ModelConfigResponse>, Status> {
-        let cards = self.state.manager().get_model_cards();
+        let cards = self.state.models().get_model_cards();
         let request_model_name = &request.into_inner().name;
         if let Some(card) = cards
             .into_iter()
@@ -934,7 +978,7 @@ impl GrpcInferenceService for KserveService {
         // actually serve an inference request — a registered ModelDeploymentCard
         // is not enough (the WorkerSet is wired up afterwards).
         Ok(Response::new(inference::ServerReadyResponse {
-            ready: self.state.manager().has_any_ready_model(),
+            ready: self.state.models().has_any_ready_model(),
         }))
     }
 
@@ -946,7 +990,7 @@ impl GrpcInferenceService for KserveService {
         Ok(Response::new(inference::ModelReadyResponse {
             ready: self
                 .state
-                .manager()
+                .models()
                 .is_model_ready_to_serve(request_model_name),
         }))
     }

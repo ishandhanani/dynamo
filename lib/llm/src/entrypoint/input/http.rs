@@ -3,29 +3,27 @@
 
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+
 use crate::{
-    discovery::{ModelManager, ModelUpdate, ModelWatcher},
-    engines::StreamingEngineAdapter,
-    entrypoint::{ChatEngineFactoryCallback, EngineConfig, input::common},
+    discovery::ModelUpdate,
+    entrypoint::EngineConfig,
+    frontend_input::{
+        FrontendInput, InProcessModelName, InputHost, InputRequirements, ModelSource,
+        run_frontend_input,
+    },
     http::service::{
         FrontendRouteExtension,
         service_v2::{self, HttpService},
     },
-    kv_router::plugins::RouterPluginBuilder,
-    namespace::NamespaceFilter,
-};
-use dynamo_frontend_protocols::types::openai::chat_completions::{
-    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_model_card::{
-    endpoint_type::EndpointType, local_model::runtime_config::TokenizerBackend,
-    model_type::ModelType, router_config::RouterConfig,
+    endpoint_type::EndpointType, local_model::LocalModel, model_type::ModelType,
 };
 use dynamo_runtime::DistributedRuntime;
-use dynamo_runtime::metrics::MetricsHierarchy;
 
 /// Dynamo's complete discovery-backed HTTP frontend.
 ///
@@ -68,71 +66,73 @@ impl HttpFrontend {
         distributed_runtime: DistributedRuntime,
         engine_config: EngineConfig,
     ) -> anyhow::Result<()> {
-        if self.plugins.request_classifier().is_some()
-            && !engine_config
-                .local_model()
-                .router_config()
-                .router_mode
-                .is_kv_routing()
-        {
-            anyhow::bail!("request classifiers require --router-mode kv");
-        }
-        if self.plugins.has_custom_plugins()
-            && !matches!(&engine_config, EngineConfig::Dynamic { .. })
-        {
-            anyhow::bail!("custom router plugins require a dynamic engine");
-        }
-
-        // Hosts that pass no resolved plugins resolve the policy file later, so read its
-        // selection from the config as well.
-        let router_config = engine_config.local_model().router_config();
-        if router_config.router_mode.is_kv_routing()
-            && !self.plugins.has_custom_worker_selection()
-            && matches!(
-                router_config
-                    .kv_router_config
-                    .selected_worker_selection_policy_instance(),
-                Ok(None)
-            )
-        {
-            tracing::warn!(
-                "Starting with Dynamo 1.8, --router-mode kv will default to the two-tier cost \
-                 function (dynamo-two-tier-cost-fn). To keep the current cost function, select a \
-                 dynamo-default-cost-fn instance in --router-policy-config."
-            );
-        }
-
-        let plugins = RouterPluginBuilder::new(self.plugins);
-        let router_config = engine_config.local_model().router_config();
-        plugins.validate_config(&router_config.kv_router_config)?;
-        crate::kv_router::check_hint_policies_route_on_kv_path(
-            router_config.router_mode,
-            &router_config.kv_router_config,
-            &crate::kv_router::EVERY_ROLE,
-        )?;
-
-        // Callers that reach the frontend without going through `run_input`
-        // still have to drain the trace sinks before the process exits. The
-        // registration is reference counted, so arriving through `run_input`
-        // simply nests inside its guard and drains once, at the outer one. It
-        // is taken before initialization because `spawn_workers` reads the
-        // registration count to decide whether the process-wide sinks follow
-        // this runtime's token.
-        let active_input = crate::request_trace::ActiveInput::register();
-
-        super::initialize_input(&distributed_runtime, &engine_config).await;
-
-        let result = run_with_router_plugins(
+        run_frontend_input(
+            HttpInput {
+                frontend_route_extensions: self.frontend_route_extensions,
+            },
             distributed_runtime,
             engine_config,
-            self.frontend_route_extensions,
-            plugins,
+            self.plugins,
         )
-        .await;
+        .await
+    }
+}
 
-        active_input.release_and_drain().await;
+/// The OpenAI compatible HTTP server as a frontend input.
+struct HttpInput {
+    frontend_route_extensions: Vec<FrontendRouteExtension>,
+}
 
-        result
+#[async_trait]
+impl FrontendInput for HttpInput {
+    fn name(&self) -> &'static str {
+        "http"
+    }
+
+    fn requirements(&self, model: &LocalModel) -> anyhow::Result<InputRequirements> {
+        Ok(InputRequirements {
+            generate_engine_capabilities: service_v2::generate_engine_capabilities(false)?,
+            systemone_enabled: model.frontend_api_config().systemone_enabled(),
+            model_updates: true,
+            // This server puts the system routes on its own listener.
+            system_routes: None,
+            in_process_model_name: InProcessModelName::Display,
+        })
+    }
+
+    async fn run(self: Box<Self>, mut host: InputHost) -> anyhow::Result<()> {
+        let http_service = build_http_service(&host, self.frontend_route_extensions)?;
+        match host.take_model_updates() {
+            ModelSource::Discovered(model_updates) => {
+                // Enable and disable routes, and update model metrics, as models come and go.
+                let mut model_updates =
+                    model_updates.expect("the HTTP input asks for model updates");
+                let service = Arc::new(http_service.clone());
+                let metrics = host.request_metrics();
+                let migration_limit = host.config().migration_limit();
+                let _endpoint_enabler_task = tokio::spawn(async move {
+                    while let Some(model_update) = model_updates.recv().await {
+                        if let Err(error) =
+                            update_http_endpoints(service.clone(), model_update.clone())
+                        {
+                            tracing::error!(%error, "failed to update HTTP endpoints");
+                        }
+                        update_model_metrics(model_update, metrics.clone(), migration_limit);
+                    }
+                });
+            }
+            ModelSource::InProcess => enable_in_process_model_endpoints(&http_service)?,
+        }
+        tracing::debug!(
+            "Supported routes: {:?}",
+            http_service
+                .route_docs()
+                .iter()
+                .map(|rd| rd.to_string())
+                .collect::<Vec<String>>()
+        );
+
+        http_service.run(host.shutdown_token()).await
     }
 }
 
@@ -158,13 +158,11 @@ pub async fn run_with_frontend_route_extensions(
         .await
 }
 
-async fn run_with_router_plugins(
-    distributed_runtime: DistributedRuntime,
-    engine_config: EngineConfig,
+fn build_http_service(
+    host: &InputHost,
     frontend_route_extensions: Vec<FrontendRouteExtension>,
-    plugins: RouterPluginBuilder,
-) -> anyhow::Result<()> {
-    let local_model = engine_config.local_model();
+) -> anyhow::Result<HttpService> {
+    let local_model = host.config();
     let mut http_service_builder = match (
         local_model.tls_cert_path(),
         local_model.tls_key_path(),
@@ -207,130 +205,23 @@ async fn run_with_router_plugins(
         http_service_builder = http_service_builder.host(http_host);
     }
     http_service_builder =
-        http_service_builder.cancel_token(Some(distributed_runtime.primary_token()));
-    http_service_builder =
-        http_service_builder.with_request_template(engine_config.local_model().request_template());
+        http_service_builder.with_request_template(local_model.request_template());
+    // The host owns the model catalog, the request metrics and the system routes;
+    // this server serves from them.
     http_service_builder = http_service_builder
-        .metrics_config(local_model.metrics_config().clone())
+        .core(Some(host.core()))
         .migration_limit(local_model.migration_limit())
         .batch_gateway_url(local_model.batch_gateway_url().map(str::to_owned))
         .frontend_api_config(local_model.frontend_api_config().clone());
-    // Share the DRT's metrics registry: the HTTP service attaches its own
-    // registry to it, so the DRT's OTLP export includes the frontend's metrics,
-    // and /metrics (default port 8000) serves the merged tree, including
-    // component-scoped metrics such as KvIndexerMetrics.
-    http_service_builder =
-        http_service_builder.drt_metrics(Some(distributed_runtime.get_metrics_registry().clone()));
-
-    // Wire DRT discovery so that router metrics (dynamo_router_*) are registered
-    // with the instance_id as the router_id label.
-    http_service_builder =
-        http_service_builder.drt_discovery(Some(distributed_runtime.discovery()));
+    // The RL worker discovery routes and the frontend load publisher take the
+    // runtime; they are not behind the input interface yet.
     http_service_builder = http_service_builder
-        .runtime(Some(distributed_runtime.clone()))
+        .runtime(Some(host.runtime().clone()))
         .namespace(local_model.namespace().map(str::to_owned));
     for extension in frontend_route_extensions {
         http_service_builder = http_service_builder.add_frontend_route_extension_arc(extension);
     }
-
-    let http_service = match engine_config {
-        EngineConfig::Dynamic {
-            ref model,
-            ref chat_engine_factory,
-            ref prefill_load_estimator,
-        } => {
-            // Pass the discovery client so the /health endpoint can query active instances
-            http_service_builder =
-                http_service_builder.discovery(Some(distributed_runtime.discovery()));
-            let http_service = http_service_builder.build()?;
-
-            let router_config = model.router_config();
-            let migration_limit = model.migration_limit();
-            let migration_max_seq_len = model.migration_max_seq_len();
-            // Listen for models registering themselves, add them to HTTP service
-            // Create namespace filter from model configuration
-            let namespace_filter = NamespaceFilter::from_namespace_and_prefix(
-                model.namespace(),
-                model.namespace_prefix(),
-            );
-            let local_model_path =
-                (!model.path().as_os_str().is_empty()).then(|| model.path().to_path_buf());
-            let generate_engine_capabilities = http_service.generate_engine_capabilities();
-            let systemone_enabled = http_service.state().systemone_enabled();
-            run_watcher(
-                distributed_runtime.clone(),
-                http_service.state().manager_clone(),
-                router_config.clone(),
-                migration_limit,
-                migration_max_seq_len,
-                namespace_filter,
-                Arc::new(http_service.clone()),
-                http_service.state().metrics_clone(),
-                chat_engine_factory.clone(),
-                prefill_load_estimator.clone(),
-                local_model_path,
-                model.runtime_config().tokenizer_backend,
-                model.runtime_config().tokenizer_fallback_enabled,
-                generate_engine_capabilities,
-                systemone_enabled,
-                plugins,
-            )
-            .await?;
-            http_service
-        }
-        EngineConfig::InProcessText { engine, model, .. } => {
-            let http_service = http_service_builder.build()?;
-            let engine = Arc::new(StreamingEngineAdapter::new(engine));
-            let manager = http_service.model_manager();
-            let checksum = model.card().mdcsum();
-            manager.add_completions_model(model.display_name(), checksum, engine.clone())?;
-            manager.add_chat_completions_model(model.display_name(), checksum, engine)?;
-
-            enable_in_process_model_endpoints(&http_service)?;
-            http_service
-        }
-        EngineConfig::InProcessTokens {
-            engine: inner_engine,
-            model,
-            ..
-        } => {
-            let http_service = http_service_builder.build()?;
-            let manager = http_service.model_manager();
-            let checksum = model.card().mdcsum();
-
-            let tokenizer = model.card().tokenizer()?;
-            let chat_pipeline = common::build_pipeline::<
-                NvCreateChatCompletionRequest,
-                NvCreateChatCompletionStreamResponse,
-            >(model.card(), inner_engine.clone(), tokenizer.clone())
-            .await?;
-            manager.add_chat_completions_model(model.display_name(), checksum, chat_pipeline)?;
-
-            let cmpl_pipeline =
-                common::build_completions_pipeline(model.card(), inner_engine, tokenizer)?;
-            manager.add_completions_model(model.display_name(), checksum, cmpl_pipeline)?;
-            enable_in_process_model_endpoints(&http_service)?;
-            http_service
-        }
-    };
-    tracing::debug!(
-        "Supported routes: {:?}",
-        http_service
-            .route_docs()
-            .iter()
-            .map(|rd| rd.to_string())
-            .collect::<Vec<String>>()
-    );
-
-    let _graceful_task = distributed_runtime.register_graceful_task();
-    let run_result = http_service.run(distributed_runtime.child_token()).await;
-
-    // Initiate runtime shutdown whenever the server exits, including bind
-    // failures, for both discovery-backed and in-process engines.
-    distributed_runtime.shutdown();
-
-    run_result?;
-    Ok(())
+    http_service_builder.build()
 }
 
 fn enable_in_process_model_endpoints(http_service: &HttpService) -> anyhow::Result<()> {
@@ -339,83 +230,6 @@ fn enable_in_process_model_endpoints(http_service: &HttpService) -> anyhow::Resu
             http_service.enable_model_endpoint(endpoint_type, true)?;
         }
     }
-    Ok(())
-}
-
-/// Spawns a task that watches for new models in store,
-/// and registers them with the ModelManager so that the HTTP service can use them.
-#[allow(clippy::too_many_arguments)]
-async fn run_watcher(
-    runtime: DistributedRuntime,
-    model_manager: Arc<ModelManager>,
-    router_config: RouterConfig,
-    migration_limit: u32,
-    migration_max_seq_len: Option<u32>,
-    namespace_filter: NamespaceFilter,
-    http_service: Arc<HttpService>,
-    metrics: Arc<dynamo_metrics::request::Metrics>,
-    chat_engine_factory: Option<ChatEngineFactoryCallback>,
-    prefill_load_estimator: Option<Arc<dyn dynamo_scheduler::host::PrefillLoadEstimator>>,
-    local_model_path: Option<PathBuf>,
-    tokenizer_backend: Option<TokenizerBackend>,
-    tokenizer_fallback_enabled: Option<bool>,
-    generate_engine_capabilities: Vec<&'static str>,
-    systemone_enabled: bool,
-    plugins: RouterPluginBuilder,
-) -> anyhow::Result<()> {
-    // Start the LoRA allocation controller when LoRA serving is enabled. The
-    // controller itself is additionally gated on the allocation config
-    // (DYN_LORA_ALLOCATION_ENABLED) inside `start_lora_controller`.
-    if crate::lora::lora_serving_enabled() {
-        let cancel_token = runtime.primary_token();
-        let _controller_handle = model_manager.start_lora_controller(cancel_token);
-    }
-
-    let mut watch_obj = ModelWatcher::new_with_plugins(
-        runtime.clone(),
-        model_manager,
-        router_config,
-        migration_limit,
-        migration_max_seq_len,
-        chat_engine_factory,
-        prefill_load_estimator,
-        metrics.clone(),
-        plugins,
-    );
-    watch_obj.set_local_model_path(local_model_path);
-    watch_obj.set_tokenizer_backend(tokenizer_backend);
-    watch_obj.set_tokenizer_fallback_enabled(tokenizer_fallback_enabled);
-    watch_obj.set_generate_engine_capabilities(generate_engine_capabilities);
-    watch_obj.set_systemone_enabled(systemone_enabled);
-    tracing::debug!("Waiting for remote model");
-    let discovery = runtime.discovery();
-    let discovery_stream = discovery
-        .list_and_watch(
-            namespace_filter.model_query(),
-            Some(runtime.primary_token()),
-        )
-        .await?;
-
-    // Create a channel to receive model type updates
-    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    watch_obj.set_notify_on_model_update(tx);
-    let watch_obj = Arc::new(watch_obj);
-
-    // Spawn a task to watch for model type changes and update HTTP service endpoints and metrics
-    let _endpoint_enabler_task = tokio::spawn(async move {
-        while let Some(model_update) = rx.recv().await {
-            if let Err(error) = update_http_endpoints(http_service.clone(), model_update.clone()) {
-                tracing::error!(%error, "failed to update HTTP endpoints");
-            }
-            update_model_metrics(model_update, metrics.clone(), migration_limit);
-        }
-    });
-
-    // Pass the discovery stream to the watcher
-    let _watcher_task = tokio::spawn(async move {
-        watch_obj.watch(discovery_stream, namespace_filter).await;
-    });
-
     Ok(())
 }
 
@@ -481,10 +295,11 @@ fn update_model_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::make_echo_engine;
+    use crate::engines::{StreamingEngineAdapter, make_echo_engine};
     use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};
+    use dynamo_model_card::router_config::RouterConfig;
 
     #[tokio::test]
     async fn configured_classifier_requires_installed_plugin() {
