@@ -38,9 +38,8 @@
 mod frontend_core;
 mod models;
 
-pub use self::frontend_core::FrontendHandle;
-pub(crate) use self::frontend_core::{FrontendCore, FrontendCoreConfig};
-pub use self::models::Models;
+pub(crate) use self::frontend_core::{FrontendCore, FrontendCoreConfig, FrontendHandle};
+pub(crate) use self::models::Models;
 
 use std::sync::Arc;
 

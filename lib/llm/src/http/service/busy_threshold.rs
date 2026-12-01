@@ -120,7 +120,7 @@ async fn json_error_middleware(request: Request, next: Next) -> Response {
     }
 }
 
-pub fn busy_threshold_router(
+pub(crate) fn busy_threshold_router(
     manager: Arc<ModelManager>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-pub fn health_check_router(
+pub(crate) fn health_check_router(
     core: Arc<FrontendHandle>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
@@ -24,7 +24,7 @@ pub fn health_check_router(
     (docs, router)
 }
 
-pub fn live_check_router(
+pub(crate) fn live_check_router(
     core: Arc<FrontendHandle>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {

@@ -32,7 +32,7 @@ use crate::discovery::{
 /// already holds the router. Every method reads: only the host adds or removes a
 /// model.
 #[derive(Clone)]
-pub struct Models {
+pub(crate) struct Models {
     catalog: Arc<ModelManager>,
 }
 

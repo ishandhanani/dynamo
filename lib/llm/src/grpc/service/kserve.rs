@@ -123,7 +123,7 @@ impl State {
 
     /// The models this service serves. Read-only: the owner of the service fills
     /// the catalog through [`KserveService::model_manager`].
-    pub fn models(&self) -> &Models {
+    pub(crate) fn models(&self) -> &Models {
         &self.models
     }
 
@@ -257,7 +257,7 @@ impl KserveService {
     }
 
     /// The catalog this service serves from, for whoever built the service to
-    /// fill. Request handlers only read it, through [`State::models`].
+    /// fill. Request handlers only read it.
     pub fn model_manager(&self) -> &ModelManager {
         self.owner_catalog.as_deref().expect(HOSTED_HAS_NO_CATALOG)
     }
@@ -267,10 +267,11 @@ impl KserveService {
         self.owner_catalog.clone().expect(HOSTED_HAS_NO_CATALOG)
     }
 
-    /// The HTTP service that serves the system routes of a service that runs
-    /// without a frontend host. `None` when a host serves them.
-    pub fn http_service(&self) -> Option<&http_service::HttpService> {
-        self.http_service.as_ref()
+    /// The HTTP service that serves the system routes of this service.
+    pub fn http_service(&self) -> &http_service::HttpService {
+        self.http_service
+            .as_ref()
+            .expect("only a service without a frontend host serves its system routes")
     }
 
     pub async fn spawn(&self, cancel_token: CancellationToken) -> JoinHandle<Result<()>> {

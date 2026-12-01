@@ -1166,10 +1166,8 @@ async fn test_kserve_frontend_metrics_reach_the_otlp_export_path() {
             .runtime(Some(drt.clone()))
             .build()
             .unwrap();
-        let own = assert_registry_is_exported(
-            service.http_service().unwrap().prometheus_registry(),
-            &drt_metrics,
-        );
+        let own =
+            assert_registry_is_exported(service.http_service().prometheus_registry(), &drt_metrics);
         assert!(
             own.contains("dynamo_frontend_metrics_start_time_seconds"),
             "{own:?}"

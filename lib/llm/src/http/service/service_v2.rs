@@ -533,7 +533,7 @@ impl State {
 
     /// The models this service serves. Read-only: the owner of the service fills
     /// the catalog through [`HttpService::model_manager`].
-    pub fn models(&self) -> &Models {
+    pub(crate) fn models(&self) -> &Models {
         &self.models
     }
 
@@ -1021,7 +1021,7 @@ impl HttpService {
     }
 
     /// The catalog this service serves from, for whoever built the service to
-    /// fill. Request handlers only read it, through [`State::models`].
+    /// fill. Request handlers only read it.
     pub fn model_manager(&self) -> &ModelManager {
         self.owner_catalog.as_deref().expect(HOSTED_HAS_NO_CATALOG)
     }
@@ -1041,15 +1041,17 @@ impl HttpService {
             .into_iter()
             .filter(|unit| models.has_models_of_type(*unit))
             .fold(ModelType::empty(), |present, unit| present | unit);
+        // Endpoint flags are process-wide and an adapter serves the same routes as
+        // its base model, so a route turns off only when the catalog holds no model
+        // for it, and turns on only when it was off.
         let anthropic = self.anthropic_api_enabled();
-        // Endpoint flags are process-wide and a LoRA adapter card carries its base
-        // model's `model_type`, so only retract units the live catalog has vacated.
-        let vacated = served.difference(present);
-        for endpoint_type in vacated.as_endpoint_types_with_anthropic(anthropic) {
-            self.enable_model_endpoint(endpoint_type, false)?;
+        let wanted = present.as_endpoint_types_with_anthropic(anthropic);
+        let current = served.as_endpoint_types_with_anthropic(anthropic);
+        for endpoint_type in current.iter().filter(|e| !wanted.contains(e)) {
+            self.enable_model_endpoint(*endpoint_type, false)?;
         }
-        for endpoint_type in present.as_endpoint_types_with_anthropic(anthropic) {
-            self.enable_model_endpoint(endpoint_type, true)?;
+        for endpoint_type in wanted.iter().filter(|e| !current.contains(e)) {
+            self.enable_model_endpoint(*endpoint_type, true)?;
         }
         *served = present;
         Ok(())

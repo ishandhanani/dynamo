@@ -64,7 +64,7 @@ pub(crate) struct FrontendCore {
 ///
 /// It gives no way to add or remove a model, and no way to reach discovery or a
 /// worker.
-pub struct FrontendHandle {
+pub(crate) struct FrontendHandle {
     models: Models,
     /// Changes after each change to the catalog.
     model_changes: watch::Receiver<u64>,
