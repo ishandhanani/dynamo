@@ -27,6 +27,7 @@ use dynamo_http_server::lifecycle::{
 use dynamo_http_server::server::{HttpServer, HttpServerConfig, listen_socket_addr};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::endpoint_type::EndpointType;
+use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_runtime::DistributedRuntime;
@@ -788,7 +789,7 @@ pub struct HttpServiceConfig {
     /// handle already has those, so the service does not read them. The host also
     /// serves the RL worker discovery routes and publishes the frontend load, so
     /// the service does neither.
-    #[builder(default = "None")]
+    #[builder(default = "None", private)]
     frontend: Option<Arc<FrontendHandle>>,
 
     #[builder(default = "8787")]
@@ -1020,23 +1021,49 @@ impl HttpService {
     }
 
     /// The catalog this service serves from, for whoever built the service to
-    /// fill.
-    ///
-    /// # Panics
-    ///
-    /// Panics for a service that a frontend host built: the host fills the
-    /// catalog, and the service only reads it, through [`State::models`].
+    /// fill. Request handlers only read it, through [`State::models`].
     pub fn model_manager(&self) -> &ModelManager {
-        self.owner_catalog
-            .as_deref()
-            .expect("a frontend host owns the catalog of this service")
+        self.owner_catalog.as_deref().expect(HOSTED_HAS_NO_CATALOG)
     }
 
     /// A shared handle to [`Self::model_manager`].
     pub fn model_manager_clone(&self) -> Arc<ModelManager> {
-        self.owner_catalog
-            .clone()
-            .expect("a frontend host owns the catalog of this service")
+        self.owner_catalog.clone().expect(HOSTED_HAS_NO_CATALOG)
+    }
+
+    /// Make the enabled model routes match the models in the catalog: a route is
+    /// on when some model has an engine for it. `served` holds the model types
+    /// whose routes this function has turned on.
+    pub(crate) fn sync_model_endpoints(&self, served: &mut ModelType) -> Result<()> {
+        let models = self.state.models();
+        let present = ModelType::all()
+            .units()
+            .into_iter()
+            .filter(|unit| models.has_models_of_type(*unit))
+            .fold(ModelType::empty(), |present, unit| present | unit);
+        let anthropic = self.anthropic_api_enabled();
+        // Endpoint flags are process-wide and a LoRA adapter card carries its base
+        // model's `model_type`, so only retract units the live catalog has vacated.
+        let vacated = served.difference(present);
+        for endpoint_type in vacated.as_endpoint_types_with_anthropic(anthropic) {
+            self.enable_model_endpoint(endpoint_type, false)?;
+        }
+        for endpoint_type in present.as_endpoint_types_with_anthropic(anthropic) {
+            self.enable_model_endpoint(endpoint_type, true)?;
+        }
+        *served = present;
+        Ok(())
+    }
+
+    /// Turn on the routes of an engine that runs in this process. Its models never
+    /// change, so the routes stay on.
+    pub(crate) fn enable_in_process_model_endpoints(&self) -> Result<()> {
+        for endpoint_type in EndpointType::all() {
+            if !matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
+                self.enable_model_endpoint(endpoint_type, true)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn frontend(&self) -> &Arc<FrontendHandle> {
@@ -1336,7 +1363,47 @@ fn append_route_docs(
     Ok(())
 }
 
+/// An [`HttpService`] that a frontend host built.
+///
+/// The host owns the model catalog, so this type gives no way to reach it: it
+/// serves the routes and turns them on and off as the catalog changes.
+#[derive(Clone)]
+pub(crate) struct HostedHttpService(HttpService);
+
+impl HostedHttpService {
+    /// Serve until `cancel_token` is cancelled.
+    pub(crate) async fn run(&self, cancel_token: CancellationToken) -> Result<()> {
+        self.0.run(cancel_token).await
+    }
+
+    /// Documentation of the routes this service serves.
+    pub(crate) fn route_docs(&self) -> &[RouteDoc] {
+        self.0.route_docs()
+    }
+
+    /// See [`HttpService::sync_model_endpoints`].
+    pub(crate) fn sync_model_endpoints(&self, served: &mut ModelType) -> Result<()> {
+        self.0.sync_model_endpoints(served)
+    }
+
+    /// See [`HttpService::enable_in_process_model_endpoints`].
+    pub(crate) fn enable_in_process_model_endpoints(&self) -> Result<()> {
+        self.0.enable_in_process_model_endpoints()
+    }
+}
+
+/// A hosted service is only reachable as a [`HostedHttpService`], which does not
+/// expose the catalog accessors.
+const HOSTED_HAS_NO_CATALOG: &str = "only a service without a frontend host exposes its catalog";
+
 impl HttpServiceConfigBuilder {
+    /// Build a service on the state of a frontend host. The service does not read
+    /// `metrics_config`, `cancel_token`, `discovery`, `drt_metrics` or
+    /// `drt_discovery`; the host's handle already has those.
+    pub(crate) fn build_hosted(self, frontend: Arc<FrontendHandle>) -> Result<HostedHttpService> {
+        Ok(HostedHttpService(self.frontend(Some(frontend)).build()?))
+    }
+
     pub fn add_frontend_route_extension<F>(mut self, extension: F) -> Self
     where
         F: Fn(FrontendExtensionContext) -> anyhow::Result<FrontendRouteSet> + Send + Sync + 'static,

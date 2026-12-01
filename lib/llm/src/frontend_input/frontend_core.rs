@@ -54,6 +54,8 @@ pub(crate) struct FrontendCoreConfig {
 pub(crate) struct FrontendCore {
     catalog: Arc<ModelManager>,
     handle: Arc<FrontendHandle>,
+    /// Bumped after each change to the catalog.
+    model_changes: watch::Sender<u64>,
 }
 
 /// The part of a frontend an input serves from: the models to serve, the request
@@ -64,8 +66,8 @@ pub(crate) struct FrontendCore {
 /// worker.
 pub struct FrontendHandle {
     models: Models,
-    /// Bumped by the host after each change to the catalog.
-    model_changes: watch::Sender<u64>,
+    /// Changes after each change to the catalog.
+    model_changes: watch::Receiver<u64>,
     admin_routes: [(Vec<RouteDoc>, Router); 2],
     request_metrics: Arc<Metrics>,
     registry: Registry,
@@ -120,9 +122,10 @@ impl FrontendCore {
             tracing::warn!("Failed to register LoRA allocation metrics: {}", e);
         }
 
+        let (model_changes, model_changes_rx) = watch::channel(0);
         let handle = Arc::new(FrontendHandle {
             models: Models::new(catalog.clone()),
-            model_changes: watch::Sender::new(0),
+            model_changes: model_changes_rx,
             // The admin routes change routing configuration, so the owner of the
             // catalog builds them. An input only mounts them.
             admin_routes: [
@@ -137,7 +140,11 @@ impl FrontendCore {
             runtime_metrics: config.runtime_metrics,
             runtime_metrics_attachment: OnceLock::new(),
         });
-        Ok(Self { catalog, handle })
+        Ok(Self {
+            catalog,
+            handle,
+            model_changes,
+        })
     }
 
     /// The catalog. Only the owner of this core fills it: the host of a frontend,
@@ -150,6 +157,12 @@ impl FrontendCore {
     pub(crate) fn handle(&self) -> &Arc<FrontendHandle> {
         &self.handle
     }
+
+    /// Signals a change of the catalog to the input. The owner sends on it after
+    /// it has changed the catalog.
+    pub(crate) fn model_change_signal(&self) -> watch::Sender<u64> {
+        self.model_changes.clone()
+    }
 }
 
 impl FrontendHandle {
@@ -161,13 +174,11 @@ impl FrontendHandle {
     /// Changes each time the host has changed the catalog. An input that depends
     /// on which models exist reads [`Self::models`] again when this changes; the
     /// catalog already holds the change by then.
+    ///
+    /// The receiver reports every change since the frontend started as not yet
+    /// seen, so an input that subscribes late misses none.
     pub(crate) fn model_changes(&self) -> watch::Receiver<u64> {
-        self.model_changes.subscribe()
-    }
-
-    /// Tell the input that the catalog changed. The host calls this.
-    pub(crate) fn models_changed(&self) {
-        self.model_changes.send_modify(|version| *version += 1);
+        self.model_changes.clone()
     }
 
     /// The routes that change routing configuration: the router policy and the

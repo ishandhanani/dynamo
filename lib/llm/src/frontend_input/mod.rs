@@ -215,6 +215,7 @@ async fn start_models(
             let (tx, mut rx) = mpsc::channel(32);
             watch_obj.set_notify_on_model_update(tx);
             let frontend = core.handle().clone();
+            let model_changes = core.model_change_signal();
             let migration_limit = model.migration_limit();
             let _model_update_task = tokio::spawn(async move {
                 while let Some(update) = rx.recv().await {
@@ -232,7 +233,7 @@ async fn start_models(
                             tracing::debug!(model_name = card.display_name, "Model removed");
                         }
                     }
-                    frontend.models_changed();
+                    model_changes.send_modify(|version| *version += 1);
                 }
             });
 

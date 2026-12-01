@@ -295,3 +295,71 @@ async fn main_loop(
     // The frontend host stops the runtime when this returns.
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engines::make_echo_engine;
+    use dynamo_model_card::local_model::LocalModelBuilder;
+    use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+    /// Finds the chat engine the way the text input does, and reports its model.
+    struct FindChatEngine {
+        found: tokio::sync::oneshot::Sender<String>,
+    }
+
+    #[async_trait]
+    impl FrontendInput for FindChatEngine {
+        fn name(&self) -> &'static str {
+            "find-chat-engine"
+        }
+
+        fn requirements(&self, config: &LocalModel) -> anyhow::Result<InputRequirements> {
+            TextInput {
+                single_prompt: None,
+            }
+            .requirements(config)
+        }
+
+        async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+            let (service_name, _engine) = chat_engine(&host).await?;
+            let _ = self.found.send(service_name);
+            Ok(())
+        }
+    }
+
+    // `run_frontend_input` takes a `request_trace::ActiveInput` registration, which
+    // is process-wide, so this shares a serialization group with the request-trace
+    // lifecycle test.
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn the_text_input_finds_an_in_process_engine_under_its_service_name() {
+        let model = LocalModelBuilder::default()
+            .model_name(Some("Text Model".to_string()))
+            .build()
+            .await
+            .unwrap();
+        let service_name = model.service_name().to_string();
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let (found, name) = tokio::sync::oneshot::channel();
+
+        run_frontend_input(
+            FindChatEngine { found },
+            drt,
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model: Box::new(model),
+            },
+            RouterPlugins::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(name.await.unwrap(), service_name);
+    }
+}

@@ -179,6 +179,23 @@ pub struct KserveService {
     grpc_tuning: GrpcTuningConfig,
 }
 
+/// A [`KserveService`] that a frontend host built.
+///
+/// The host owns the model catalog and serves the system routes, so this type
+/// gives no way to reach either: it only serves gRPC.
+pub(crate) struct HostedKserveService(KserveService);
+
+impl HostedKserveService {
+    /// Serve until `cancel_token` is cancelled.
+    pub(crate) async fn run(&self, cancel_token: CancellationToken) -> Result<()> {
+        self.0.run(cancel_token).await
+    }
+}
+
+/// A hosted service is only reachable as a [`HostedKserveService`], which does
+/// not expose the catalog accessors.
+const HOSTED_HAS_NO_CATALOG: &str = "only a service without a frontend host exposes its catalog";
+
 #[derive(Clone, Builder)]
 #[builder(pattern = "owned", build_fn(private, name = "build_internal"))]
 pub struct KserveServiceConfig {
@@ -219,7 +236,7 @@ pub struct KserveServiceConfig {
     /// The host then serves the system routes, and this service does not read
     /// `http_metrics_port`, `http_metrics_host`, `metrics_prefix`,
     /// `http_cancel_token`, `runtime` or `namespace`.
-    #[builder(default = "None")]
+    #[builder(default = "None", private)]
     frontend: Option<Arc<FrontendHandle>>,
 
     #[builder(default = "GrpcTuningConfig::from_env()")]
@@ -240,23 +257,14 @@ impl KserveService {
     }
 
     /// The catalog this service serves from, for whoever built the service to
-    /// fill.
-    ///
-    /// # Panics
-    ///
-    /// Panics for a service that a frontend host built: the host fills the
-    /// catalog, and the service only reads it, through [`State::models`].
+    /// fill. Request handlers only read it, through [`State::models`].
     pub fn model_manager(&self) -> &ModelManager {
-        self.owner_catalog
-            .as_deref()
-            .expect("a frontend host owns the catalog of this service")
+        self.owner_catalog.as_deref().expect(HOSTED_HAS_NO_CATALOG)
     }
 
     /// A shared handle to [`Self::model_manager`].
     pub fn model_manager_clone(&self) -> Arc<ModelManager> {
-        self.owner_catalog
-            .clone()
-            .expect("a frontend host owns the catalog of this service")
+        self.owner_catalog.clone().expect(HOSTED_HAS_NO_CATALOG)
     }
 
     /// The HTTP service that serves the system routes of a service that runs
@@ -310,6 +318,17 @@ impl KserveService {
 }
 
 impl KserveServiceConfigBuilder {
+    /// Build a service on the state of a frontend host, which also serves the
+    /// system routes. The service does not read `http_metrics_port`,
+    /// `http_metrics_host`, `metrics_prefix`, `http_cancel_token`, `runtime` or
+    /// `namespace`.
+    pub(crate) fn build_hosted(
+        self,
+        frontend: Arc<FrontendHandle>,
+    ) -> Result<HostedKserveService, anyhow::Error> {
+        Ok(HostedKserveService(self.frontend(Some(frontend)).build()?))
+    }
+
     pub fn build(self) -> Result<KserveService, anyhow::Error> {
         let config: KserveServiceConfig = self.build_internal()?;
         anyhow::ensure!(

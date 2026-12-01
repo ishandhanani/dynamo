@@ -1045,7 +1045,8 @@ async fn test_draining_http1_rejection_closes_keepalive_without_cutting_admitted
         let catalog = service.model_manager_clone();
         let release = Arc::new(tokio::sync::Notify::new());
         let card = ModelDeploymentCard::with_name_only("drain-model");
-        catalog.as_ref()
+        catalog
+            .as_ref()
             .add_chat_completions_model(
                 "drain-model",
                 card.mdcsum(),
@@ -1145,7 +1146,8 @@ async fn test_sse_keep_alive_emits_comments_during_idle_stream() {
 
     let first_token_gate = Arc::new(tokio::sync::Notify::new());
     let card = ModelDeploymentCard::with_name_only("idle-stream-model");
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model(
             "idle-stream-model",
             card.mdcsum(),
@@ -1713,7 +1715,8 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
         .link_terminal(frontend)
         .unwrap();
     let card = ModelDeploymentCard::with_name_only(MODEL);
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model(MODEL, card.mdcsum(), pipeline)
         .unwrap();
 
@@ -2139,10 +2142,12 @@ async fn post_streaming_with_check(
     let engine = Arc::new(InvalidArgumentEngine {
         delay: BACKEND_ERROR_DELAY,
     });
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
         .unwrap();
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
         .unwrap();
 
@@ -2199,7 +2204,8 @@ async fn test_streaming_chat_until_first_event_holds_status_for_first_item() {
 
     let first_token_gate = Arc::new(tokio::sync::Notify::new());
     let card = ModelDeploymentCard::with_name_only("gated-model");
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model(
             "gated-model",
             card.mdcsum(),
@@ -2392,7 +2398,8 @@ async fn start_anthropic_first_event_service(
 
     let metrics = state.metrics_clone();
     let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
         .unwrap();
 
@@ -2659,7 +2666,8 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
     let metrics = state.metrics_clone();
     let card = ModelDeploymentCard::with_name_only(MODEL);
     let engine = Arc::new(SilentEngine::new(on_kill));
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model(MODEL, card.mdcsum(), engine.clone())
         .unwrap();
 
@@ -2847,7 +2855,8 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
 
     let card = ModelDeploymentCard::with_name_only(MODEL);
     let engine = Arc::new(BatchSiblingEngine::new());
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_completions_model(MODEL, card.mdcsum(), engine.clone())
         .unwrap();
 
@@ -2997,7 +3006,8 @@ async fn test_audio_speech_alias_meters_under_primary_model() {
     let state = service.state_clone();
     let catalog = service.model_manager_clone();
     let card = ModelDeploymentCard::with_name_only(PRIMARY);
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_audios_model(PRIMARY, card.mdcsum(), engine.clone())
         .unwrap();
     // Audio requests resolve an alias through its primary model registration.
@@ -4069,7 +4079,8 @@ async fn check_reject_media_openai(status: StatusCode) {
         .unwrap();
     let checksum = card.mdcsum().to_string();
     let engine = Arc::new(NvExtCaptureEngine::default());
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
         .unwrap();
 
@@ -4192,7 +4203,8 @@ async fn check_reject_media_openai(status: StatusCode) {
         .chain(responses_image_cases)
         .chain([tool_image_case])
     {
-        let metric_model = catalog.as_ref()
+        let metric_model = catalog
+            .as_ref()
             .metric_model_for(request["model"].as_str().unwrap())
             .to_string();
         let endpoint = if path == "/v1/responses" {
@@ -4336,7 +4348,8 @@ async fn check_reject_media_anthropic(status: StatusCode) {
         .unwrap();
     let checksum = card.mdcsum().to_string();
     let engine = Arc::new(NvExtCaptureEngine::default());
-    catalog.as_ref()
+    catalog
+        .as_ref()
         .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
         .unwrap();
     let metric_model = catalog.as_ref().metric_model_for("text-only").to_string();
@@ -4560,7 +4573,8 @@ impl ImageOmissionService {
                     .unwrap();
             }
             let checksum = card.mdcsum().to_string();
-            catalog.as_ref()
+            catalog
+                .as_ref()
                 .add_chat_completions_model_with_card(name, &checksum, card, engine.clone())
                 .unwrap();
         }

@@ -14,12 +14,10 @@ use crate::{
     },
     http::service::{
         FrontendRouteExtension,
-        service_v2::{self, HttpService},
+        service_v2::{self, HostedHttpService},
     },
 };
-use dynamo_model_card::{
-    endpoint_type::EndpointType, local_model::LocalModel, model_type::ModelType,
-};
+use dynamo_model_card::{local_model::LocalModel, model_type::ModelType};
 use dynamo_runtime::DistributedRuntime;
 
 /// Dynamo's complete discovery-backed HTTP frontend.
@@ -108,7 +106,7 @@ impl FrontendInput for HttpInput {
             let _endpoint_enabler_task = tokio::spawn(async move {
                 let mut served = ModelType::empty();
                 loop {
-                    if let Err(error) = sync_http_endpoints(&service, &mut served) {
+                    if let Err(error) = service.sync_model_endpoints(&mut served) {
                         tracing::error!(%error, "failed to update HTTP endpoints");
                     }
                     if model_changes.changed().await.is_err() {
@@ -117,7 +115,7 @@ impl FrontendInput for HttpInput {
                 }
             });
         } else {
-            enable_in_process_model_endpoints(&http_service)?;
+            http_service.enable_in_process_model_endpoints()?;
         }
         tracing::debug!(
             "Supported routes: {:?}",
@@ -157,7 +155,7 @@ pub async fn run_with_frontend_route_extensions(
 fn build_http_service(
     host: &InputHost,
     frontend_route_extensions: Vec<FrontendRouteExtension>,
-) -> anyhow::Result<HttpService> {
+) -> anyhow::Result<HostedHttpService> {
     let local_model = host.config();
     let mut http_service_builder = match (
         local_model.tls_cert_path(),
@@ -202,58 +200,26 @@ fn build_http_service(
     }
     http_service_builder =
         http_service_builder.with_request_template(local_model.request_template());
-    // The host owns the model catalog, the request metrics and the system routes;
-    // this server serves from them.
     http_service_builder = http_service_builder
-        .frontend(Some(host.frontend()))
         .migration_limit(local_model.migration_limit())
         .batch_gateway_url(local_model.batch_gateway_url().map(str::to_owned))
         .frontend_api_config(local_model.frontend_api_config().clone());
     for extension in frontend_route_extensions {
         http_service_builder = http_service_builder.add_frontend_route_extension_arc(extension);
     }
-    http_service_builder.build()
-}
-
-fn enable_in_process_model_endpoints(http_service: &HttpService) -> anyhow::Result<()> {
-    for endpoint_type in EndpointType::all() {
-        if !matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
-            http_service.enable_model_endpoint(endpoint_type, true)?;
-        }
-    }
-    Ok(())
-}
-
-/// Make the enabled HTTP routes match the models in the catalog: a route is on
-/// when some model has an engine for it. `served` holds the model types whose
-/// routes this function has turned on.
-fn sync_http_endpoints(service: &HttpService, served: &mut ModelType) -> anyhow::Result<()> {
-    let models = service.state().models();
-    let present = ModelType::all()
-        .units()
-        .into_iter()
-        .filter(|unit| models.has_models_of_type(*unit))
-        .fold(ModelType::empty(), |present, unit| present | unit);
-    let anthropic = service.anthropic_api_enabled();
-    // Endpoint flags are process-wide and a LoRA adapter card carries its base
-    // model's `model_type`, so only retract units the live catalog has vacated.
-    let vacated = served.difference(present);
-    for endpoint_type in vacated.as_endpoint_types_with_anthropic(anthropic) {
-        service.enable_model_endpoint(endpoint_type, false)?;
-    }
-    for endpoint_type in present.as_endpoint_types_with_anthropic(anthropic) {
-        service.enable_model_endpoint(endpoint_type, true)?;
-    }
-    *served = present;
-    Ok(())
+    // The host owns the model catalog, the request metrics and the system routes;
+    // this server serves from them.
+    http_service_builder.build_hosted(host.frontend())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engines::{StreamingEngineAdapter, make_echo_engine};
+    use crate::http::service::service_v2::HttpService;
     use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_model_card::endpoint_type::EndpointType;
     use dynamo_model_card::router_config::RouterConfig;
     use std::sync::Arc;
 
@@ -367,6 +333,91 @@ mod tests {
         }
     }
 
+    /// The whole path through the frontend host, with no worker: the host fills
+    /// the catalog with the in-process engine, the HTTP input turns its routes on,
+    /// and a request reaches the engine. The system routes are on the same
+    /// listener.
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn an_in_process_engine_is_served_through_the_host() {
+        use dynamo_model_card::local_model::LocalModelBuilder;
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+        use std::time::Duration;
+
+        let port = {
+            let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let model = Box::new(
+            LocalModelBuilder::default()
+                .model_name(Some("in-process-model".to_string()))
+                .http_host(Some("127.0.0.1".to_string()))
+                .http_port(port)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let frontend = tokio::spawn(run(
+            drt.clone(),
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model,
+            },
+        ));
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match client.get(format!("{base}/health")).send().await {
+                    Ok(response) if response.status().is_success() => break,
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        })
+        .await
+        .expect("the frontend must become healthy");
+
+        let response = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "in-process-model",
+                "messages": [{"role": "user", "content": "hello"}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "hello");
+
+        let metrics = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics.contains("dynamo_frontend_requests_total"),
+            "the host's registry is served on the input's listener"
+        );
+
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), frontend)
+            .await
+            .expect("the frontend must stop when the runtime shuts down")
+            .unwrap()
+            .unwrap();
+    }
+
     fn chat_engine() -> OpenAIChatCompletionsStreamingEngine {
         Arc::new(StreamingEngineAdapter::new(make_echo_engine()))
     }
@@ -387,14 +438,14 @@ mod tests {
             .unwrap();
 
         let mut served = ModelType::empty();
-        sync_http_endpoints(&service, &mut served).unwrap();
+        service.sync_model_endpoints(&mut served).unwrap();
         assert!(service.model_endpoint_enabled(EndpointType::Chat));
         assert!(service.model_endpoint_enabled(EndpointType::Responses));
 
         // The host changes the catalog before it signals the change, so the
         // frontend observes the post-removal catalog.
         manager.remove_model("base-model-adapter");
-        sync_http_endpoints(&service, &mut served).unwrap();
+        service.sync_model_endpoints(&mut served).unwrap();
         assert!(
             service.model_endpoint_enabled(EndpointType::Chat),
             "unloading one adapter must leave /v1/chat/completions serving the base model"
@@ -405,7 +456,7 @@ mod tests {
         );
 
         manager.remove_model("base-model");
-        sync_http_endpoints(&service, &mut served).unwrap();
+        service.sync_model_endpoints(&mut served).unwrap();
         assert!(
             !service.model_endpoint_enabled(EndpointType::Chat),
             "removing the last chat model must disable /v1/chat/completions"

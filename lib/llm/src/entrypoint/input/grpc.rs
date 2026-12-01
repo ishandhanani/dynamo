@@ -61,9 +61,8 @@ impl FrontendInput for GrpcInput {
         // input it has nothing to enable or disable as models come and go.
         let grpc_service = kserve::KserveService::builder()
             .port(host.config().http_port()) // [WIP] generalize port..
-            .frontend(Some(host.frontend()))
             .with_request_template(host.config().request_template())
-            .build()?;
+            .build_hosted(host.frontend())?;
         grpc_service.run(host.shutdown_token()).await
     }
 }

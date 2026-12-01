@@ -21,8 +21,8 @@ use dynamo_frontend_protocols::types::{
 use dynamo_model_card::{model_card::ModelDeploymentCard, model_type::ModelType};
 
 use crate::discovery::{
-    GenerateEngineSelection, Model, ModelManager, ModelManagerError, SystemOneExecutionSelection,
-    SystemOneSelectionError,
+    ChatEngineSelection, GenerateEngineSelection, Model, ModelManager, ModelManagerError,
+    SystemOneExecutionSelection, SystemOneSelectionError,
 };
 
 /// The models this frontend serves, and the engine to call for each.
@@ -170,34 +170,6 @@ impl Models {
         self.catalog.get_tensor_engine(model)
     }
 
-    pub(crate) fn get_chat_completions_engine_with_parsing(
-        &self,
-        model: &str,
-    ) -> Result<
-        (
-            OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        ),
-        ModelManagerError,
-    > {
-        self.catalog.get_chat_completions_engine_with_parsing(model)
-    }
-
-    pub(crate) fn get_chat_completions_engine_with_parsing_for_capability(
-        &self,
-        model: &str,
-        capability: &str,
-    ) -> Result<
-        Option<(
-            OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        )>,
-        ModelManagerError,
-    > {
-        self.catalog
-            .get_chat_completions_engine_with_parsing_for_capability(model, capability)
-    }
-
     pub(crate) fn get_completions_engine_with_parsing(
         &self,
         model: &str,
@@ -209,21 +181,6 @@ impl Models {
         ModelManagerError,
     > {
         self.catalog.get_completions_engine_with_parsing(model)
-    }
-
-    pub(crate) fn get_chat_completions_engine_with_input_policy(
-        &self,
-        model: &str,
-    ) -> Result<
-        (
-            OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-            crate::chat_input::ChatInputPolicy,
-        ),
-        ModelManagerError,
-    > {
-        self.catalog
-            .get_chat_completions_engine_with_input_policy(model)
     }
 
     pub(crate) fn list_transcriptions_models(&self) -> Vec<String> {
@@ -265,5 +222,21 @@ impl Models {
         model: &str,
     ) -> Result<OpenAIChatCompletionsStreamingEngine, ModelManagerError> {
         self.catalog.get_chat_completions_engine(model)
+    }
+
+    pub(crate) fn get_chat_completions_selection(
+        &self,
+        model: &str,
+    ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        self.catalog.get_chat_completions_selection(model)
+    }
+
+    pub(crate) fn get_chat_completions_selection_for_capability(
+        &self,
+        model: &str,
+        capability: &str,
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
+        self.catalog
+            .get_chat_completions_selection_for_capability(model, capability)
     }
 }
