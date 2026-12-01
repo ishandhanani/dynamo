@@ -14,29 +14,32 @@
 //!   run_frontend_input(input, runtime, engine_config, plugins)
 //!        |
 //!        |  validate the router config, start the trace sinks
-//!        |  create the FrontendCore: catalog, metrics, system routes, lifecycle
+//!        |  create the FrontendCore: the catalog, and the FrontendHandle on it
 //!        |  input.requirements()  ->  start discovery, fill the catalog
+//!        |  publish the frontend load, serve the RL worker discovery routes
 //!        |
 //!        +-- input.run(host)            the input owns this loop
-//!        |      host.models()           look an engine up, per request
-//!        |      host.request_metrics()  record the request
+//!        |      frontend.models()           look an engine up, per request
+//!        |      frontend.request_metrics()  record the request
+//!        |      frontend.model_changes()    learn that the catalog changed
 //!        |
 //!        +-- serve the system routes, if the input has no HTTP listener for them
 //!        |
 //!        |  shut the runtime down, drain the trace sinks
 //! ```
 //!
-//! The catalog is the boundary. The host writes it; an input reads it through
-//! [`Models`] and never sees the discovery or the routers behind it.
+//! The catalog is the boundary. The host writes it and keeps the runtime; an
+//! input gets a [`FrontendHandle`], reads the catalog through [`Models`], and never
+//! sees the discovery or the routers behind it.
 //!
-//! This interface is private to the crate. The HTTP and gRPC frontends are its
-//! two implementations.
+//! This interface is private to the crate. The HTTP, gRPC and text frontends
+//! implement it.
 
 mod frontend_core;
 mod models;
 
-pub use self::frontend_core::FrontendCore;
-pub(crate) use self::frontend_core::FrontendCoreConfig;
+pub use self::frontend_core::FrontendHandle;
+pub(crate) use self::frontend_core::{FrontendCore, FrontendCoreConfig};
 pub use self::models::Models;
 
 use std::sync::Arc;
@@ -46,8 +49,8 @@ use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_metrics::request::Metrics;
 use dynamo_model_card::local_model::LocalModel;
+use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::metrics::MetricsHierarchy;
 use dynamo_runtime::{CancellationToken, DistributedRuntime};
 use tokio::sync::mpsc;
@@ -56,6 +59,7 @@ use crate::{
     discovery::{ModelUpdate, ModelWatcher},
     engines::StreamingEngineAdapter,
     entrypoint::{EngineConfig, input::common},
+    http::service::{metrics::update_metrics_from_mdc, service_v2},
     kv_router::plugins::RouterPluginBuilder,
     namespace::NamespaceFilter,
 };
@@ -68,7 +72,7 @@ pub(crate) trait FrontendInput: Send + 'static {
 
     /// What this input needs from the host. The host reads this once, before it
     /// starts discovery.
-    fn requirements(&self, model: &LocalModel) -> anyhow::Result<InputRequirements>;
+    fn requirements(&self, config: &LocalModel) -> anyhow::Result<InputRequirements>;
 
     /// Serve requests until the input stops or `host.shutdown_token()` is cancelled.
     /// The catalog is already being filled when this is called.
@@ -82,12 +86,15 @@ pub(crate) struct InputRequirements {
     pub(crate) generate_engine_capabilities: Vec<&'static str>,
     /// Whether this input serves SystemOne requests.
     pub(crate) systemone_enabled: bool,
-    /// Whether this input reads [`InputHost::take_model_updates`]. The host keeps
-    /// no updates for an input that does not.
-    pub(crate) model_updates: bool,
-    /// Where the host serves the system routes. `None` means the input has an HTTP
-    /// listener and puts the routes of [`InputHost::core`] on it.
+    /// Where the host serves the system routes. `None` means the host does not
+    /// serve them: the input puts the routes of [`InputHost::frontend`] on its own
+    /// HTTP listener, or has none.
     pub(crate) system_routes: Option<SystemRoutesAddr>,
+    /// Whether the host publishes this frontend's load to the Pool Relay.
+    pub(crate) publish_frontend_load: bool,
+    /// Whether the host serves the RL worker discovery routes, when they are
+    /// enabled.
+    pub(crate) rl_worker_discovery: bool,
     /// The name an in-process engine is registered under.
     pub(crate) in_process_model_name: InProcessModelName,
 }
@@ -108,73 +115,48 @@ pub(crate) enum InProcessModelName {
     Service,
 }
 
-/// Where the models of this frontend come from.
-pub(crate) enum ModelSource {
-    /// Workers register models at runtime. Each change to the catalog arrives here
-    /// after the catalog itself has changed. `None` when the input did not ask for
-    /// updates, or has taken them already.
-    Discovered(Option<mpsc::Receiver<ModelUpdate>>),
-    /// The engine runs in this process. Its models are already in the catalog and
-    /// never change.
-    InProcess,
-}
-
 /// The services a frontend gives to its input.
 pub(crate) struct InputHost {
-    core: Arc<FrontendCore>,
-    runtime: DistributedRuntime,
-    model: Box<LocalModel>,
-    model_source: ModelSource,
+    frontend: Arc<FrontendHandle>,
+    config: Box<LocalModel>,
+    shutdown: CancellationToken,
+    models_are_discovered: bool,
 }
 
 impl InputHost {
-    /// The frontend request metrics. An input records each request here.
-    pub(crate) fn request_metrics(&self) -> Arc<Metrics> {
-        self.core.request_metrics().clone()
-    }
-
-    /// The shared frontend state: the models to serve ([`FrontendCore::models`]),
-    /// the system routes and the service lifecycle. An input builds its service on
-    /// this.
-    pub(crate) fn core(&self) -> Arc<FrontendCore> {
-        self.core.clone()
+    /// What the input serves from: the models, the request metrics, the system and
+    /// admin routes, and the service lifecycle.
+    pub(crate) fn frontend(&self) -> Arc<FrontendHandle> {
+        self.frontend.clone()
     }
 
     /// The frontend configuration: listen address, TLS, API options.
     pub(crate) fn config(&self) -> &LocalModel {
-        &self.model
+        &self.config
     }
 
     /// Cancelled when the frontend shuts down.
     pub(crate) fn shutdown_token(&self) -> CancellationToken {
-        self.runtime.child_token()
+        self.shutdown.clone()
     }
 
-    /// Where the models come from, with the stream of catalog changes if the input
-    /// asked for it. Returns the changes once.
-    pub(crate) fn take_model_updates(&mut self) -> ModelSource {
-        match &mut self.model_source {
-            ModelSource::Discovered(updates) => ModelSource::Discovered(updates.take()),
-            ModelSource::InProcess => ModelSource::InProcess,
-        }
-    }
-
-    /// The runtime. An input must not use it to reach discovery or workers; the
-    /// HTTP service takes it for the RL worker discovery routes and the frontend
-    /// load publisher, which are not behind this interface yet.
-    pub(crate) fn runtime(&self) -> &DistributedRuntime {
-        &self.runtime
+    /// Whether workers register the models at runtime. When `false`, the engine
+    /// runs in this process: its models are already in the catalog and never
+    /// change.
+    pub(crate) fn models_are_discovered(&self) -> bool {
+        self.models_are_discovered
     }
 }
 
 /// Fill the catalog of `core`, and keep it current for discovered models.
+/// Returns whether the models are discovered.
 async fn start_models(
     core: &FrontendCore,
     runtime: &DistributedRuntime,
     engine_config: &EngineConfig,
     plugins: RouterPluginBuilder,
     requirements: &InputRequirements,
-) -> anyhow::Result<ModelSource> {
+) -> anyhow::Result<bool> {
     let catalog = core.catalog();
     let in_process_name = |model: &LocalModel| match requirements.in_process_model_name {
         InProcessModelName::Display => model.display_name().to_string(),
@@ -205,7 +187,7 @@ async fn start_models(
                 model.migration_max_seq_len(),
                 chat_engine_factory.clone(),
                 prefill_load_estimator.clone(),
-                core.request_metrics().clone(),
+                core.handle().request_metrics().clone(),
                 plugins,
             );
             watch_obj.set_local_model_path(
@@ -227,16 +209,38 @@ async fn start_models(
                 )
                 .await?;
 
-            let updates = requirements.model_updates.then(|| {
-                let (tx, rx) = mpsc::channel(32);
-                watch_obj.set_notify_on_model_update(tx);
-                rx
+            // The watcher reports each change after it has changed the catalog. The
+            // host records the model's metrics, then tells the input to read the
+            // catalog again.
+            let (tx, mut rx) = mpsc::channel(32);
+            watch_obj.set_notify_on_model_update(tx);
+            let frontend = core.handle().clone();
+            let migration_limit = model.migration_limit();
+            let _model_update_task = tokio::spawn(async move {
+                while let Some(update) = rx.recv().await {
+                    match update {
+                        ModelUpdate::Added(card) => {
+                            tracing::debug!(model_name = card.display_name, "Model added");
+                            update_metrics_from_mdc(
+                                frontend.request_metrics(),
+                                &card,
+                                migration_limit,
+                            );
+                        }
+                        // Metrics are not removed, to preserve historical data.
+                        ModelUpdate::Removed(card) => {
+                            tracing::debug!(model_name = card.display_name, "Model removed");
+                        }
+                    }
+                    frontend.models_changed();
+                }
             });
+
             let watch_obj = Arc::new(watch_obj);
             let _watcher_task = tokio::spawn(async move {
                 watch_obj.watch(discovery_stream, namespace_filter).await;
             });
-            Ok(ModelSource::Discovered(updates))
+            Ok(true)
         }
         EngineConfig::InProcessText { engine, model } => {
             let engine = Arc::new(StreamingEngineAdapter::new(engine.clone()));
@@ -244,7 +248,7 @@ async fn start_models(
             let checksum = model.card().mdcsum();
             catalog.add_completions_model(&name, checksum, engine.clone())?;
             catalog.add_chat_completions_model(&name, checksum, engine)?;
-            Ok(ModelSource::InProcess)
+            Ok(false)
         }
         EngineConfig::InProcessTokens { engine, model, .. } => {
             let name = in_process_name(model);
@@ -259,7 +263,7 @@ async fn start_models(
             let cmpl_pipeline =
                 common::build_completions_pipeline(model.card(), engine.clone(), tokenizer)?;
             catalog.add_completions_model(&name, checksum, cmpl_pipeline)?;
-            Ok(ModelSource::InProcess)
+            Ok(false)
         }
     }
 }
@@ -351,45 +355,56 @@ async fn host_and_run(
         // Router metrics (dynamo_router_*) carry the instance id as `router_id`.
         router_id: Some(runtime.discovery().instance_id()),
     })?;
+    let frontend = core.handle().clone();
 
     let requirements = input.requirements(model)?;
-    let model_source = start_models(&core, runtime, &engine_config, plugins, &requirements).await?;
-
-    let name = input.name();
-    tracing::debug!(input = name, "Starting frontend input");
-    let host = InputHost {
-        core: core.clone(),
-        runtime: runtime.clone(),
-        model: Box::new(model.clone()),
-        model_source,
-    };
-    let Some(system_routes) = requirements.system_routes else {
-        return input.run(host).await;
-    };
+    let models_are_discovered =
+        start_models(&core, runtime, &engine_config, plugins, &requirements).await?;
 
     // Telemetry continues during drain and stops on every exit path.
     let publisher_cancel = CancellationToken::new();
     let _publisher_guard = publisher_cancel.clone().drop_guard();
-    if crate::pool_relay::serving_load_publishing_enabled() {
-        let lifecycle = core.lifecycle().clone();
+    if requirements.publish_frontend_load && crate::pool_relay::serving_load_publishing_enabled() {
+        let lifecycle = frontend.lifecycle().clone();
         crate::frontend_load::start_frontend_load_publisher(
             runtime.clone(),
             crate::frontend_load::frontend_load_namespace(model.namespace().map(str::to_owned)),
             core.catalog().clone(),
-            core.request_metrics().clone(),
+            frontend.request_metrics().clone(),
             move || lifecycle.is_ready(),
             publisher_cancel.child_token(),
         );
     }
+
+    let shutdown = runtime.child_token();
+    if requirements.rl_worker_discovery && env_is_truthy("DYN_ENABLE_RL") {
+        let rl_port = service_v2::default_rl_port();
+        tracing::info!(rl_port, "RL worker discovery enabled at /v1/rl/workers");
+        service_v2::spawn_rl_listener(
+            service_v2::rl_routes(runtime)?,
+            model.http_host().as_deref().unwrap_or("0.0.0.0"),
+            rl_port,
+            &shutdown,
+        )
+        .await?;
+    }
+
+    let name = input.name();
+    tracing::debug!(input = name, "Starting frontend input");
+    let host = InputHost {
+        frontend: frontend.clone(),
+        config: Box::new(model.clone()),
+        shutdown: shutdown.clone(),
+        models_are_discovered,
+    };
+    let Some(system_routes) = requirements.system_routes else {
+        return input.run(host).await;
+    };
     // Both run until the shutdown token is cancelled; the first error stops the
     // frontend.
     tokio::try_join!(
         input.run(host),
-        core.serve_system_routes(
-            system_routes.host,
-            system_routes.port,
-            runtime.child_token()
-        ),
+        frontend.serve_system_routes(system_routes.host, system_routes.port, shutdown),
     )?;
     Ok(())
 }
@@ -417,9 +432,11 @@ mod tests {
             Ok(InputRequirements::default())
         }
 
-        async fn run(self: Box<Self>, mut host: InputHost) -> anyhow::Result<()> {
-            assert!(matches!(host.take_model_updates(), ModelSource::InProcess));
-            let _ = self.seen.send(host.core().models().model_display_names());
+        async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+            assert!(!host.models_are_discovered());
+            let _ = self
+                .seen
+                .send(host.frontend().models().model_display_names());
             Ok(())
         }
     }

@@ -4,16 +4,13 @@
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
 use std::path::Path;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::{
-    discovery::ModelUpdate,
     entrypoint::EngineConfig,
     frontend_input::{
-        FrontendInput, InProcessModelName, InputHost, InputRequirements, ModelSource,
-        run_frontend_input,
+        FrontendInput, InProcessModelName, InputHost, InputRequirements, run_frontend_input,
     },
     http::service::{
         FrontendRouteExtension,
@@ -89,39 +86,38 @@ impl FrontendInput for HttpInput {
         "http"
     }
 
-    fn requirements(&self, model: &LocalModel) -> anyhow::Result<InputRequirements> {
+    fn requirements(&self, config: &LocalModel) -> anyhow::Result<InputRequirements> {
         Ok(InputRequirements {
             generate_engine_capabilities: service_v2::generate_engine_capabilities(false)?,
-            systemone_enabled: model.frontend_api_config().systemone_enabled(),
-            model_updates: true,
+            systemone_enabled: config.frontend_api_config().systemone_enabled(),
             // This server puts the system routes on its own listener.
             system_routes: None,
+            publish_frontend_load: true,
+            rl_worker_discovery: true,
             in_process_model_name: InProcessModelName::Display,
         })
     }
 
-    async fn run(self: Box<Self>, mut host: InputHost) -> anyhow::Result<()> {
+    async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
         let http_service = build_http_service(&host, self.frontend_route_extensions)?;
-        match host.take_model_updates() {
-            ModelSource::Discovered(model_updates) => {
-                // Enable and disable routes, and update model metrics, as models come and go.
-                let mut model_updates =
-                    model_updates.expect("the HTTP input asks for model updates");
-                let service = Arc::new(http_service.clone());
-                let metrics = host.request_metrics();
-                let migration_limit = host.config().migration_limit();
-                let _endpoint_enabler_task = tokio::spawn(async move {
-                    while let Some(model_update) = model_updates.recv().await {
-                        if let Err(error) =
-                            update_http_endpoints(service.clone(), model_update.clone())
-                        {
-                            tracing::error!(%error, "failed to update HTTP endpoints");
-                        }
-                        update_model_metrics(model_update, metrics.clone(), migration_limit);
+        if host.models_are_discovered() {
+            // Enable and disable routes as models come and go. Subscribe before the
+            // first look at the catalog, so no change between the two is missed.
+            let mut model_changes = host.frontend().model_changes();
+            let service = http_service.clone();
+            let _endpoint_enabler_task = tokio::spawn(async move {
+                let mut served = ModelType::empty();
+                loop {
+                    if let Err(error) = sync_http_endpoints(&service, &mut served) {
+                        tracing::error!(%error, "failed to update HTTP endpoints");
                     }
-                });
-            }
-            ModelSource::InProcess => enable_in_process_model_endpoints(&http_service)?,
+                    if model_changes.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        } else {
+            enable_in_process_model_endpoints(&http_service)?;
         }
         tracing::debug!(
             "Supported routes: {:?}",
@@ -209,15 +205,10 @@ fn build_http_service(
     // The host owns the model catalog, the request metrics and the system routes;
     // this server serves from them.
     http_service_builder = http_service_builder
-        .core(Some(host.core()))
+        .frontend(Some(host.frontend()))
         .migration_limit(local_model.migration_limit())
         .batch_gateway_url(local_model.batch_gateway_url().map(str::to_owned))
         .frontend_api_config(local_model.frontend_api_config().clone());
-    // The RL worker discovery routes and the frontend load publisher take the
-    // runtime; they are not behind the input interface yet.
-    http_service_builder = http_service_builder
-        .runtime(Some(host.runtime().clone()))
-        .namespace(local_model.namespace().map(str::to_owned));
     for extension in frontend_route_extensions {
         http_service_builder = http_service_builder.add_frontend_route_extension_arc(extension);
     }
@@ -233,63 +224,28 @@ fn enable_in_process_model_endpoints(http_service: &HttpService) -> anyhow::Resu
     Ok(())
 }
 
-/// Updates HTTP service endpoints based on available model types
-fn update_http_endpoints(service: Arc<HttpService>, model_type: ModelUpdate) -> anyhow::Result<()> {
-    tracing::debug!(
-        "Updating HTTP service endpoints for model type: {:?}",
-        model_type
-    );
-    match model_type {
-        ModelUpdate::Added(card) => {
-            // Handle all supported endpoint types, not just the first one
-            for endpoint_type in card
-                .model_type
-                .as_endpoint_types_with_anthropic(service.anthropic_api_enabled())
-            {
-                service.enable_model_endpoint(endpoint_type, true)?;
-            }
-        }
-        ModelUpdate::Removed(card) => {
-            // Endpoint flags are process-wide and a LoRA adapter card carries its base
-            // model's `model_type`, so only retract units the live catalog has vacated.
-            let manager = service.model_manager();
-            let vacated = card
-                .model_type
-                .units()
-                .into_iter()
-                .filter(|unit| !manager.has_models_of_type(*unit))
-                .fold(ModelType::empty(), |vacated, unit| vacated | unit);
-            for endpoint_type in
-                vacated.as_endpoint_types_with_anthropic(service.anthropic_api_enabled())
-            {
-                service.enable_model_endpoint(endpoint_type, false)?;
-            }
-        }
+/// Make the enabled HTTP routes match the models in the catalog: a route is on
+/// when some model has an engine for it. `served` holds the model types whose
+/// routes this function has turned on.
+fn sync_http_endpoints(service: &HttpService, served: &mut ModelType) -> anyhow::Result<()> {
+    let models = service.state().models();
+    let present = ModelType::all()
+        .units()
+        .into_iter()
+        .filter(|unit| models.has_models_of_type(*unit))
+        .fold(ModelType::empty(), |present, unit| present | unit);
+    let anthropic = service.anthropic_api_enabled();
+    // Endpoint flags are process-wide and a LoRA adapter card carries its base
+    // model's `model_type`, so only retract units the live catalog has vacated.
+    let vacated = served.difference(present);
+    for endpoint_type in vacated.as_endpoint_types_with_anthropic(anthropic) {
+        service.enable_model_endpoint(endpoint_type, false)?;
     }
+    for endpoint_type in present.as_endpoint_types_with_anthropic(anthropic) {
+        service.enable_model_endpoint(endpoint_type, true)?;
+    }
+    *served = present;
     Ok(())
-}
-
-/// Updates metrics for model type changes
-fn update_model_metrics(
-    model_type: ModelUpdate,
-    metrics: Arc<dynamo_metrics::request::Metrics>,
-    migration_limit: u32,
-) {
-    match model_type {
-        ModelUpdate::Added(card) => {
-            tracing::debug!("Updating metrics for added model: {}", card.display_name);
-            crate::http::service::metrics::update_metrics_from_mdc(
-                &metrics,
-                &card,
-                migration_limit,
-            );
-        }
-        ModelUpdate::Removed(card) => {
-            tracing::debug!(model_name = card.display_name, "Model removed");
-            // Note: Metrics are typically not removed to preserve historical data
-            // This matches the behavior in the polling task
-        }
-    }
 }
 
 #[cfg(test)]
@@ -298,8 +254,8 @@ mod tests {
     use crate::engines::{StreamingEngineAdapter, make_echo_engine};
     use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
     use dynamo_kv_router::config::KvRouterConfig;
-    use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};
     use dynamo_model_card::router_config::RouterConfig;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn configured_classifier_requires_installed_plugin() {
@@ -415,17 +371,10 @@ mod tests {
         Arc::new(StreamingEngineAdapter::new(make_echo_engine()))
     }
 
-    fn chat_card(name: &str) -> ModelDeploymentCard {
-        let mut card = ModelDeploymentCard::with_name_only(name);
-        card.model_type = ModelType::Chat;
-        card
-    }
-
-    /// A LoRA adapter card is a clone of its base model's card, so it carries
-    /// `ModelType::Chat` for a chat model. Because endpoint flags are process-wide,
-    /// treating that removal as "disable chat" answers `404` on
-    /// `/v1/chat/completions` for the base model and every sibling adapter that is
-    /// still registered. The retraction must instead follow the live catalog.
+    /// Endpoint flags are process-wide, and an adapter serves the same routes as
+    /// its base model. Disabling chat when one adapter unloads would answer `404`
+    /// on `/v1/chat/completions` for the base model and every sibling adapter that
+    /// is still registered, so the retraction follows the live catalog.
     #[test]
     fn unloading_one_adapter_keeps_chat_enabled_for_the_base_model() {
         let service = Arc::new(HttpService::builder().build().unwrap());
@@ -437,22 +386,15 @@ mod tests {
             .add_chat_completions_model("base-model-adapter", "ck-adapter", chat_engine())
             .unwrap();
 
-        let base_card = chat_card("base-model");
-        let mut adapter_card = chat_card("base-model-adapter");
-        adapter_card.lora = Some(LoraInfo {
-            name: "base-model-adapter".to_string(),
-            max_gpu_lora_count: None,
-        });
-
-        update_http_endpoints(service.clone(), ModelUpdate::Added(base_card.clone())).unwrap();
-        update_http_endpoints(service.clone(), ModelUpdate::Added(adapter_card.clone())).unwrap();
+        let mut served = ModelType::empty();
+        sync_http_endpoints(&service, &mut served).unwrap();
         assert!(service.model_endpoint_enabled(EndpointType::Chat));
         assert!(service.model_endpoint_enabled(EndpointType::Responses));
 
-        // The watcher drops the model from the manager before it emits the removal,
-        // so the frontend observes the post-removal catalog.
+        // The host changes the catalog before it signals the change, so the
+        // frontend observes the post-removal catalog.
         manager.remove_model("base-model-adapter");
-        update_http_endpoints(service.clone(), ModelUpdate::Removed(adapter_card)).unwrap();
+        sync_http_endpoints(&service, &mut served).unwrap();
         assert!(
             service.model_endpoint_enabled(EndpointType::Chat),
             "unloading one adapter must leave /v1/chat/completions serving the base model"
@@ -463,7 +405,7 @@ mod tests {
         );
 
         manager.remove_model("base-model");
-        update_http_endpoints(service.clone(), ModelUpdate::Removed(base_card)).unwrap();
+        sync_http_endpoints(&service, &mut served).unwrap();
         assert!(
             !service.model_endpoint_enabled(EndpointType::Chat),
             "removing the last chat model must disable /v1/chat/completions"

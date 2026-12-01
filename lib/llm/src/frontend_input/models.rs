@@ -18,7 +18,7 @@ use dynamo_frontend_protocols::types::{
         transcriptions::OpenAITranscriptionsStreamingEngine, videos::OpenAIVideosStreamingEngine,
     },
 };
-use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::{model_card::ModelDeploymentCard, model_type::ModelType};
 
 use crate::discovery::{
     GenerateEngineSelection, Model, ModelManager, ModelManagerError, SystemOneExecutionSelection,
@@ -250,5 +250,20 @@ impl Models {
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
         self.catalog
             .get_systemone_execution_selection(requested_model, required_candidates)
+    }
+
+    pub(crate) fn has_models_of_type(&self, model_type: ModelType) -> bool {
+        self.catalog.has_models_of_type(model_type)
+    }
+
+    pub(crate) fn list_chat_completions_models(&self) -> Vec<String> {
+        self.catalog.list_chat_completions_models()
+    }
+
+    pub(crate) fn get_chat_completions_engine(
+        &self,
+        model: &str,
+    ) -> Result<OpenAIChatCompletionsStreamingEngine, ModelManagerError> {
+        self.catalog.get_chat_completions_engine(model)
     }
 }

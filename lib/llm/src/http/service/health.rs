@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::RouteDoc;
-use crate::frontend_input::FrontendCore;
+use crate::frontend_input::FrontendHandle;
 use axum::{Json, Router, http::Method, http::StatusCode, response::IntoResponse, routing::get};
 use dynamo_runtime::instances::list_all_instances;
 use serde::Deserialize;
@@ -10,7 +10,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 pub fn health_check_router(
-    core: Arc<FrontendCore>,
+    core: Arc<FrontendHandle>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let health_path = path.unwrap_or_else(|| "/health".to_string());
@@ -24,7 +24,10 @@ pub fn health_check_router(
     (docs, router)
 }
 
-pub fn live_check_router(core: Arc<FrontendCore>, path: Option<String>) -> (Vec<RouteDoc>, Router) {
+pub fn live_check_router(
+    core: Arc<FrontendHandle>,
+    path: Option<String>,
+) -> (Vec<RouteDoc>, Router) {
     let live_path = path.unwrap_or_else(|| "/live".to_string());
 
     let docs: Vec<RouteDoc> = vec![RouteDoc::new(Method::GET, &live_path)];
@@ -37,7 +40,7 @@ pub fn live_check_router(core: Arc<FrontendCore>, path: Option<String>) -> (Vec<
 }
 
 async fn live_handler(
-    axum::extract::State(core): axum::extract::State<Arc<FrontendCore>>,
+    axum::extract::State(core): axum::extract::State<Arc<FrontendHandle>>,
 ) -> impl IntoResponse {
     // Check if the http service is being cancelled/shutdown
     if core.cancel_token().is_cancelled() {
@@ -66,7 +69,7 @@ struct HealthQuery {
 }
 
 async fn health_handler(
-    axum::extract::State(core): axum::extract::State<Arc<FrontendCore>>,
+    axum::extract::State(core): axum::extract::State<Arc<FrontendHandle>>,
     axum::extract::Query(query): axum::extract::Query<HealthQuery>,
 ) -> impl IntoResponse {
     if !core.lifecycle().is_ready() {

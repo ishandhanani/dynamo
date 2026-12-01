@@ -41,15 +41,16 @@ impl FrontendInput for GrpcInput {
         "grpc"
     }
 
-    fn requirements(&self, model: &LocalModel) -> anyhow::Result<InputRequirements> {
+    fn requirements(&self, config: &LocalModel) -> anyhow::Result<InputRequirements> {
         Ok(InputRequirements {
             // gRPC has no HTTP listener, so the host serves the system routes.
             system_routes: Some(SystemRoutesAddr {
                 host: "0.0.0.0".to_string(),
-                port: model
+                port: config
                     .http_metrics_port()
                     .unwrap_or(DEFAULT_HTTP_METRICS_PORT),
             }),
+            publish_frontend_load: true,
             in_process_model_name: InProcessModelName::Service,
             ..Default::default()
         })
@@ -60,7 +61,7 @@ impl FrontendInput for GrpcInput {
         // input it has nothing to enable or disable as models come and go.
         let grpc_service = kserve::KserveService::builder()
             .port(host.config().http_port()) // [WIP] generalize port..
-            .core(Some(host.core()))
+            .frontend(Some(host.frontend()))
             .with_request_template(host.config().request_template())
             .build()?;
         grpc_service.run(host.shutdown_token()).await

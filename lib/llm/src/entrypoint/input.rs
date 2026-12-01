@@ -122,7 +122,9 @@ pub async fn run_input_with_frontend_route_extensions(
     // caller's token, and this input owns their teardown.
     let active_input = crate::request_trace::ActiveInput::register();
 
-    if !matches!(&in_opt, Input::Http) {
+    // The HTTP, gRPC and text frontends run through the frontend host, which
+    // initializes the trace sinks itself.
+    if matches!(&in_opt, Input::Endpoint(_)) {
         initialize_input(&drt, &engine_config).await;
     }
 

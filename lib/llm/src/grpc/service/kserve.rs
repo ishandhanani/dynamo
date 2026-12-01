@@ -11,7 +11,7 @@ use crate::http::service::service_v2 as http_service;
 use dynamo_metrics::request::Metrics;
 
 use crate::discovery::ModelManager;
-use crate::frontend_input::{FrontendCore, Models};
+use crate::frontend_input::{FrontendHandle, Models};
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_frontend_protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
@@ -164,8 +164,9 @@ pub struct KserveService {
     // The state we share with every request handler
     state: Arc<State>,
 
-    // The frontend state this service serves from
-    core: Arc<FrontendCore>,
+    // The catalog, when this service created its own frontend state. A frontend
+    // host keeps the catalog to itself.
+    owner_catalog: Option<Arc<ModelManager>>,
 
     // HTTP service for the metrics endpoint, when no frontend host serves it
     http_service: Option<http_service::HttpService>,
@@ -219,7 +220,7 @@ pub struct KserveServiceConfig {
     /// `http_metrics_port`, `http_metrics_host`, `metrics_prefix`,
     /// `http_cancel_token`, `runtime` or `namespace`.
     #[builder(default = "None")]
-    core: Option<Arc<FrontendCore>>,
+    frontend: Option<Arc<FrontendHandle>>,
 
     #[builder(default = "GrpcTuningConfig::from_env()")]
     grpc_tuning: GrpcTuningConfig,
@@ -238,15 +239,24 @@ impl KserveService {
         Arc::as_ref(&self.state)
     }
 
-    /// The catalog this service serves from. Its owner fills it: the host of a
-    /// frontend, or whoever built this service to run without one.
+    /// The catalog this service serves from, for whoever built the service to
+    /// fill.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a service that a frontend host built: the host fills the
+    /// catalog, and the service only reads it, through [`State::models`].
     pub fn model_manager(&self) -> &ModelManager {
-        self.core.catalog()
+        self.owner_catalog
+            .as_deref()
+            .expect("a frontend host owns the catalog of this service")
     }
 
     /// A shared handle to [`Self::model_manager`].
     pub fn model_manager_clone(&self) -> Arc<ModelManager> {
-        self.core.catalog().clone()
+        self.owner_catalog
+            .clone()
+            .expect("a frontend host owns the catalog of this service")
     }
 
     /// The HTTP service that serves the system routes of a service that runs
@@ -309,14 +319,14 @@ impl KserveServiceConfigBuilder {
 
         // A frontend host owns the catalog, the metrics and the system routes, and
         // serves those routes itself.
-        if let Some(core) = config.core {
+        if let Some(frontend) = config.frontend {
             let state = Arc::new(State {
-                models: core.models().clone(),
-                metrics: core.request_metrics().clone(),
+                models: frontend.models().clone(),
+                metrics: frontend.request_metrics().clone(),
             });
             return Ok(KserveService {
                 state,
-                core,
+                owner_catalog: None,
                 http_service: None,
                 port: config.port,
                 host: config.host,
@@ -351,15 +361,15 @@ impl KserveServiceConfigBuilder {
             .build()?;
 
         // Share the HTTP service's model catalog and metrics object with gRPC state
-        let core = http_service.core().clone();
+        let frontend = http_service.frontend();
         let state = Arc::new(State {
-            models: core.models().clone(),
-            metrics: core.request_metrics().clone(),
+            models: frontend.models().clone(),
+            metrics: frontend.request_metrics().clone(),
         });
 
         Ok(KserveService {
             state,
-            core,
+            owner_catalog: Some(http_service.model_manager_clone()),
             http_service: Some(http_service),
             port: config.port,
             host: config.host,

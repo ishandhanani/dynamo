@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The state every frontend input shares, whichever transport it serves.
+//! The state of a frontend that does not depend on its transport, and the handle
+//! an input gets to it.
 
 use std::sync::{Arc, OnceLock};
 
@@ -18,12 +19,15 @@ use dynamo_runtime::metrics::{
     tokio_perf::{ensure_tokio_perf_metrics_registered_prometheus, tokio_metrics_and_canary_loop},
     transport_metrics::ensure_transport_metrics_registered_prometheus,
 };
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 use super::Models;
 use crate::discovery::ModelManager;
-use crate::http::service::{RouteDoc, health, metrics, worker_metrics};
+use crate::http::service::{
+    RouteDoc, busy_threshold, health, metrics, router_policy, worker_metrics,
+};
 use crate::kv_router::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
 
 /// How to build a [`FrontendCore`].
@@ -41,16 +45,28 @@ pub(crate) struct FrontendCoreConfig {
     pub(crate) router_id: Option<u64>,
 }
 
-/// What a frontend owns once, for every input: the model catalog, the request
-/// metrics and their registry, the service lifecycle, and the system routes
-/// (`/health`, `/live`, `/metrics`) built from them.
+/// What a frontend owns once, for every input: the model catalog, and the
+/// [`FrontendHandle`] its input serves from.
 ///
-/// The host of a frontend creates one and gives it to its input. A service that
-/// runs with no host creates its own, and whoever built that service is then the
-/// one that fills the catalog.
-pub struct FrontendCore {
+/// The host of a frontend creates one, keeps it, and gives the handle to its
+/// input. A service that runs with no host creates its own, and whoever built that
+/// service is then the one that fills the catalog.
+pub(crate) struct FrontendCore {
     catalog: Arc<ModelManager>,
+    handle: Arc<FrontendHandle>,
+}
+
+/// The part of a frontend an input serves from: the models to serve, the request
+/// metrics and their registry, the service lifecycle, and the routes built from
+/// them (`/health`, `/live`, `/metrics` and the admin routes).
+///
+/// It gives no way to add or remove a model, and no way to reach discovery or a
+/// worker.
+pub struct FrontendHandle {
     models: Models,
+    /// Bumped by the host after each change to the catalog.
+    model_changes: watch::Sender<u64>,
+    admin_routes: [(Vec<RouteDoc>, Router); 2],
     request_metrics: Arc<Metrics>,
     registry: Registry,
     lifecycle: Arc<ServiceObserver>,
@@ -61,7 +77,7 @@ pub struct FrontendCore {
 }
 
 impl FrontendCore {
-    pub(crate) fn new(config: FrontendCoreConfig) -> anyhow::Result<Arc<Self>> {
+    pub(crate) fn new(config: FrontendCoreConfig) -> anyhow::Result<Self> {
         let catalog = Arc::new(ModelManager::new());
         let cancel_token = config.cancel_token.unwrap_or_default().child_token();
         let discovery = config.discovery.unwrap_or_else(|| {
@@ -104,9 +120,15 @@ impl FrontendCore {
             tracing::warn!("Failed to register LoRA allocation metrics: {}", e);
         }
 
-        Ok(Arc::new(Self {
+        let handle = Arc::new(FrontendHandle {
             models: Models::new(catalog.clone()),
-            catalog,
+            model_changes: watch::Sender::new(0),
+            // The admin routes change routing configuration, so the owner of the
+            // catalog builds them. An input only mounts them.
+            admin_routes: [
+                router_policy::router_policy_router(catalog.clone()),
+                busy_threshold::busy_threshold_router(catalog.clone(), None),
+            ],
             request_metrics,
             registry,
             lifecycle: Arc::new(ServiceObserver::default()),
@@ -114,18 +136,44 @@ impl FrontendCore {
             cancel_token,
             runtime_metrics: config.runtime_metrics,
             runtime_metrics_attachment: OnceLock::new(),
-        }))
+        });
+        Ok(Self { catalog, handle })
     }
 
+    /// The catalog. Only the owner of this core fills it: the host of a frontend,
+    /// or whoever built a service that runs without one.
+    pub(crate) fn catalog(&self) -> &Arc<ModelManager> {
+        &self.catalog
+    }
+
+    /// What an input serves from.
+    pub(crate) fn handle(&self) -> &Arc<FrontendHandle> {
+        &self.handle
+    }
+}
+
+impl FrontendHandle {
     /// The read-only catalog an input serves from.
     pub(crate) fn models(&self) -> &Models {
         &self.models
     }
 
-    /// The catalog itself. Only the owner of this core fills it: the host of a
-    /// frontend, or whoever built a service that runs without one.
-    pub(crate) fn catalog(&self) -> &Arc<ModelManager> {
-        &self.catalog
+    /// Changes each time the host has changed the catalog. An input that depends
+    /// on which models exist reads [`Self::models`] again when this changes; the
+    /// catalog already holds the change by then.
+    pub(crate) fn model_changes(&self) -> watch::Receiver<u64> {
+        self.model_changes.subscribe()
+    }
+
+    /// Tell the input that the catalog changed. The host calls this.
+    pub(crate) fn models_changed(&self) {
+        self.model_changes.send_modify(|version| *version += 1);
+    }
+
+    /// The routes that change routing configuration: the router policy and the
+    /// busy thresholds. They belong on an admin listener.
+    pub(crate) fn admin_routes(&self) -> [(Vec<RouteDoc>, Router); 2] {
+        self.admin_routes.clone()
     }
 
     pub(crate) fn request_metrics(&self) -> &Arc<Metrics> {
