@@ -199,6 +199,69 @@ pub mod generic {
             ServerStreamingEngine<NvCreateTensorRequest, Annotated<NvCreateTensorResponse>>;
     }
 
+    pub mod actions {
+        use super::*;
+        use serde::{Deserialize, Serialize};
+
+        /// What one [`ActionFrame`] carries.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum ActionFrameKind {
+            /// A binary WebSocket message; `data` is its payload, opaque to
+            /// the frontend (OpenPI: MessagePack with NumPy markers).
+            Binary,
+            /// A text WebSocket message; `data` is its UTF-8 payload.
+            Text,
+            /// The sender closed the connection. Sent by a worker to make the
+            /// frontend close the WebSocket; `code` and `reason` are optional.
+            Close,
+        }
+
+        /// One WebSocket message of a robot action-policy connection, relayed
+        /// unchanged between the client and the worker that owns the
+        /// connection's protocol state.
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct ActionFrame {
+            pub kind: ActionFrameKind,
+            #[serde(with = "serde_bytes", default)]
+            pub data: Vec<u8>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub code: Option<u16>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub reason: Option<String>,
+        }
+
+        impl ActionFrame {
+            pub fn binary(data: Vec<u8>) -> Self {
+                Self {
+                    kind: ActionFrameKind::Binary,
+                    data,
+                    code: None,
+                    reason: None,
+                }
+            }
+
+            pub fn text(data: Vec<u8>) -> Self {
+                Self {
+                    kind: ActionFrameKind::Text,
+                    data,
+                    code: None,
+                    reason: None,
+                }
+            }
+        }
+
+        /// A [`BidirectionalStreamingEngine`] for robot action policies served
+        /// over the OpenPI WebSocket protocol (`/v1/realtime/robot/openpi`).
+        ///
+        /// One stream per WebSocket connection: the frontend forwards each
+        /// client message as an [`ActionFrame`] and writes each frame the
+        /// worker yields back to the socket. The worker owns the protocol
+        /// (handshake, sessions, limits), so the frontend never decodes `data`.
+        pub type ActionBidirectionalEngine =
+            BidirectionalStreamingEngine<ActionFrame, Annotated<ActionFrame>>;
+    }
+
     pub mod realtime {
         use super::*;
 
@@ -219,4 +282,5 @@ pub mod generic {
     }
 }
 
+pub use generic::actions::{ActionBidirectionalEngine, ActionFrame, ActionFrameKind};
 pub use generic::realtime::RealtimeBidirectionalEngine;

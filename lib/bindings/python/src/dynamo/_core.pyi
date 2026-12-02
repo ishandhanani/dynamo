@@ -1897,7 +1897,7 @@ class ModelType:
     """OpenAI-style surfaces supported by a model.
 
     Values are Chat, Completions, Embedding, Classify, Pooling, Rerank,
-    TensorBased, Images, Audios, Transcriptions, Videos, Realtime, and Empty
+    TensorBased, Images, Audios, Transcriptions, Videos, Realtime, Actions, and Empty
     (no OpenAI surface).
     """
     # No OpenAI surface — used by prefill / encode workers whose role is
@@ -1916,6 +1916,7 @@ class ModelType:
     Transcriptions: ModelType
     Videos: ModelType
     Realtime: ModelType
+    Actions: ModelType
     # Sequence-classification / cross-encoder pooling models served on /v1/classify.
     Classify: ModelType
     # Raw pooler output served on /v1/pooling (token embeddings, logits, rewards).
