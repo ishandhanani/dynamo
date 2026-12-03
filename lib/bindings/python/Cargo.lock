@@ -2306,6 +2306,7 @@ dependencies = [
  "percent-encoding",
  "rmp-serde",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",

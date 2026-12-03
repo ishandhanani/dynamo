@@ -451,6 +451,30 @@ class OmniArgGroup(ArgGroup):
                 "of the unary multimodal endpoint."
             ),
         )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--openpi",
+            env_var="DYN_OMNI_OPENPI",
+            default=False,
+            help=(
+                "Serve a ModelType.Actions robot-policy endpoint (OpenPI "
+                "WebSocket protocol, /v1/realtime/robot/openpi) backed by a "
+                "vLLM-Omni policy, instead of the unary multimodal endpoint. "
+                "The policy's deploy config (--stage-configs-path) must "
+                "provide policy_server_config."
+            ),
+        )
+        add_argument(
+            g,
+            flag_name="--robot-openpi-idle-timeout",
+            env_var="DYN_OMNI_ROBOT_OPENPI_IDLE_TIMEOUT",
+            default=30.0,
+            arg_type=float,
+            help=(
+                "Seconds an OpenPI robot connection may stay idle before the "
+                "worker closes it. 0 disables the timeout."
+            ),
+        )
 
 
 class OmniConfig(DynamoRuntimeConfig):
@@ -487,6 +511,10 @@ class OmniConfig(DynamoRuntimeConfig):
 
     # Realtime (bidirectional) serving mode
     realtime: bool = False
+
+    # OpenPI robot-policy (bidirectional) serving mode
+    openpi: bool = False
+    robot_openpi_idle_timeout: float = 30.0
 
     # Reserved compatibility fields for shared/base LoRA registration paths.
     # Omni currently overrides LoRA discovery registration, but these fields
@@ -562,8 +590,19 @@ class OmniConfig(DynamoRuntimeConfig):
             raise ValueError(
                 "--realtime cannot be combined with --stage-id or --omni-router"
             )
-        if self.no_guardrails and (
+        if self.openpi and (
             self.stage_id is not None or self.omni_router or self.realtime
+        ):
+            raise ValueError(
+                "--openpi cannot be combined with --stage-id, --omni-router, or --realtime"
+            )
+        if self.robot_openpi_idle_timeout < 0:
+            raise ValueError("--robot-openpi-idle-timeout must be >= 0")
+        if self.no_guardrails and (
+            self.stage_id is not None
+            or self.omni_router
+            or self.realtime
+            or self.openpi
         ):
             raise ValueError(
                 "--no-guardrails is only supported by aggregated Omni workers"

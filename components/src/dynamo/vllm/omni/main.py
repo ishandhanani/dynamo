@@ -25,6 +25,7 @@ from dynamo.vllm.handlers import get_lora_manager
 from dynamo.vllm.main import setup_metrics_collection
 from dynamo.vllm.omni.health_check import build_omni_health_check_payload
 from dynamo.vllm.omni.image_edit import image_edit_capability
+from dynamo.vllm.omni.openpi_handler import init_omni_openpi
 from dynamo.vllm.omni.realtime_utils import init_omni_realtime
 from dynamo.vllm.omni.stage_router import init_omni_stage_router
 from dynamo.vllm.omni.stage_worker import init_omni_stage
@@ -264,6 +265,9 @@ async def worker():
     elif config.realtime:
         await init_omni_realtime(runtime, config, shutdown_endpoints, shutdown_event)
         logger.debug("init_omni_realtime completed, exiting...")
+    elif config.openpi:
+        await init_omni_openpi(runtime, config, shutdown_endpoints, shutdown_event)
+        logger.debug("init_omni_openpi completed, exiting...")
     else:
         await init_omni(runtime, config, shutdown_event)
         logger.debug("Omni worker completed, exiting...")
