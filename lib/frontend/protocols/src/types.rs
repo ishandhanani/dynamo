@@ -201,6 +201,7 @@ pub mod generic {
 
     pub mod actions {
         use super::*;
+        use bytes::Bytes;
         use serde::{Deserialize, Serialize};
 
         /// What one [`ActionFrame`] carries.
@@ -223,8 +224,8 @@ pub mod generic {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         pub struct ActionFrame {
             pub kind: ActionFrameKind,
-            #[serde(with = "serde_bytes", default)]
-            pub data: Vec<u8>,
+            #[serde(default)]
+            pub data: Bytes,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub code: Option<u16>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,19 +233,19 @@ pub mod generic {
         }
 
         impl ActionFrame {
-            pub fn binary(data: Vec<u8>) -> Self {
+            pub fn binary(data: impl Into<Bytes>) -> Self {
                 Self {
                     kind: ActionFrameKind::Binary,
-                    data,
+                    data: data.into(),
                     code: None,
                     reason: None,
                 }
             }
 
-            pub fn text(data: Vec<u8>) -> Self {
+            pub fn text(data: impl Into<Bytes>) -> Self {
                 Self {
                     kind: ActionFrameKind::Text,
-                    data,
+                    data: data.into(),
                     code: None,
                     reason: None,
                 }

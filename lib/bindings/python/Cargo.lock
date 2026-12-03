@@ -2306,7 +2306,6 @@ dependencies = [
  "percent-encoding",
  "rmp-serde",
  "serde",
- "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -2588,6 +2587,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
  "tonic 0.13.1",
  "tonic-build 0.13.1",
@@ -2794,6 +2794,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-openpi"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "dynamo-backend-common",
+ "dynamo-frontend-protocols",
+ "dynamo-model-card",
+ "dynamo-router-protocol",
+ "dynamo-runtime",
+ "futures",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "dynamo-parsers"
 version = "11.0.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2980,6 +3000,7 @@ dependencies = [
  "dynamo-mocker",
  "dynamo-mocker-engine",
  "dynamo-model-card",
+ "dynamo-openpi",
  "dynamo-parsers",
  "dynamo-pool-relay",
  "dynamo-preprocessor",
@@ -9490,8 +9511,12 @@ checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -9940,6 +9965,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.18",
  "utf-8",

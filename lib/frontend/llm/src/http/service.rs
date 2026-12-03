@@ -44,6 +44,7 @@ pub mod service_v2;
 pub mod systemone;
 #[cfg(test)]
 mod unified_replay_tests;
+mod websocket;
 mod worker_metrics;
 
 pub use axum;

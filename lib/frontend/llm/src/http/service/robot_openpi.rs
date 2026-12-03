@@ -20,30 +20,28 @@
 //! name, so an unmodified client reaches the sole policy.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::{
     Router,
     extract::{
         Query, State,
-        ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code},
+        ws::{Message, Utf8Bytes, WebSocketUpgrade, close_code},
     },
     http::Method,
-    response::{IntoResponse, Response},
+    response::Response,
     routing::get,
 };
 use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::types::{ActionBidirectionalEngine, ActionFrame, ActionFrameKind};
 use dynamo_runtime::engine::AsyncEngineContextProvider;
 use dynamo_runtime::pipeline::{Context, RequestStream};
-use futures::{
-    SinkExt, StreamExt,
-    stream::{SplitSink, SplitStream},
-};
+use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, error::CapacityError};
 
+use super::websocket::{self, SOCKET_WRITE_TIMEOUT, StopGeneration, close_message};
 use super::{RouteDoc, service_v2};
 
 #[cfg(test)]
@@ -61,9 +59,6 @@ const MAX_CLIENT_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// observation at a time, so a full queue means the client is far ahead;
 /// stop reading the socket until the worker catches up.
 const REQUEST_CHANNEL_CAPACITY: usize = 16;
-
-const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// vLLM-Omni's reply when no robot policy is being served, byte for byte.
 const POLICY_NOT_AVAILABLE: &str =
@@ -91,43 +86,12 @@ async fn robot_openpi_ws_handler(
     Query(query): Query<RobotOpenPiQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let permit = state.acquire_inflight();
-    // Count the upgrade attempt before the readiness gate so shutdown cannot
-    // observe zero inflight while this WebSocket admission is in progress.
-    if !state.is_ready() {
-        drop(permit);
-        return super::openai::ErrorMessage::_service_unavailable().into_response();
-    }
-
-    upgrade
+    let upgrade = upgrade
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
-        .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
-        .on_upgrade(move |socket| async move {
-            let (mut ws_tx, mut ws_rx) = socket.split();
-            let cancel = state.cancel_token();
-            let close = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                close = handle_socket(&mut ws_tx, &mut ws_rx, &state, query.model.as_deref()) => close,
-            };
-            let message = if cancel.is_cancelled() {
-                close_message(close_code::RESTART, "service restarting")
-            } else {
-                close.unwrap_or_else(|| close_message(close_code::NORMAL, ""))
-            };
-            // At the deadline, attempt the close once without waiting on a backpressured peer.
-            tokio::select! {
-                biased;
-                _ = async {
-                    let _ = ws_tx.send(message).await;
-                    let _ = ws_tx.close().await;
-                } => {},
-                _ = cancel.cancelled() => {},
-                _ = tokio::time::sleep(CLOSE_DRAIN_TIMEOUT) => {},
-            }
-            drop(permit);
-        })
-        .into_response()
+        .max_frame_size(MAX_CLIENT_MESSAGE_BYTES);
+    websocket::upgrade(upgrade, state, "", move |writer, reader, state| {
+        Box::pin(handle_socket(writer, reader, state, query.model))
+    })
 }
 
 /// Pick the engine for a connection: the named model, or the only action model.
@@ -158,26 +122,18 @@ fn select_engine(manager: &ModelManager, model: Option<&str>) -> Option<ActionBi
 /// Relay one connection. Returns the Close frame to send, or `None` for a
 /// normal close.
 async fn handle_socket(
-    ws_tx: &mut SplitSink<WebSocket, Message>,
-    ws_rx: &mut SplitStream<WebSocket>,
+    ws_tx: &mut websocket::Writer,
+    ws_rx: &mut websocket::Reader,
     state: &service_v2::State,
-    model: Option<&str>,
+    model: Option<String>,
 ) -> Option<Message> {
-    let Some(engine) = select_engine(state.manager(), model) else {
+    let Some(engine) = select_engine(state.manager(), model.as_deref()) else {
         let _ = ws_tx
             .send(Message::Text(Utf8Bytes::from_static(POLICY_NOT_AVAILABLE)))
             .await;
         return None;
     };
     relay(ws_rx, ws_tx, engine).await
-}
-
-struct StopGeneration(dynamo_runtime::engine::Context);
-
-impl Drop for StopGeneration {
-    fn drop(&mut self) {
-        self.0.stop_generating();
-    }
 }
 
 async fn relay<S, T>(
@@ -217,9 +173,9 @@ where
                 }
                 let Some(frame) = annotated.data else { continue; };
                 let message = match frame.kind {
-                    ActionFrameKind::Binary => Message::Binary(frame.data.into()),
-                    ActionFrameKind::Text => match String::from_utf8(frame.data) {
-                        Ok(text) => Message::Text(text.into()),
+                    ActionFrameKind::Binary => Message::Binary(frame.data),
+                    ActionFrameKind::Text => match Utf8Bytes::try_from(frame.data) {
+                        Ok(text) => Message::Text(text),
                         Err(_) => {
                             tracing::warn!("robot OpenPI worker sent a non-UTF-8 text frame");
                             return Some(close_message(close_code::ERROR, "worker stream failed"));
@@ -252,15 +208,19 @@ where
             }
             msg = ws_rx.next(), if pending.is_none() && worker_reading => {
                 match msg {
-                    Some(Ok(Message::Binary(data))) => pending = Some(ActionFrame::binary(data.to_vec())),
+                    Some(Ok(Message::Binary(data))) => pending = Some(ActionFrame::binary(data)),
                     Some(Ok(Message::Text(text))) => {
-                        pending = Some(ActionFrame::text(text.as_str().as_bytes().to_vec()));
+                        pending = Some(ActionFrame::text(text));
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => return None,
                     Some(Err(error)) => {
                         tracing::debug!(%error, "robot OpenPI client socket error");
-                        return is_message_too_long(&error).then(|| {
+                        let oversized = matches!(
+                            error.into_inner().downcast_ref::<WebSocketError>(),
+                            Some(WebSocketError::Capacity(CapacityError::MessageTooLong { .. }))
+                        );
+                        return oversized.then(|| {
                             close_message(
                                 close_code::SIZE,
                                 &format!("frame exceeds limit of {MAX_CLIENT_MESSAGE_BYTES} bytes"),
@@ -271,23 +231,4 @@ where
             }
         }
     }
-}
-
-/// Whether a socket read failed because the message was over the size limit.
-fn is_message_too_long(error: &axum::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if current.to_string().contains("Message too long") {
-            return true;
-        }
-        source = current.source();
-    }
-    false
-}
-
-fn close_message(code: u16, reason: &str) -> Message {
-    Message::Close(Some(CloseFrame {
-        code,
-        reason: Utf8Bytes::from(reason.to_string()),
-    }))
 }

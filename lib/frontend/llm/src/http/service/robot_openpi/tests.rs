@@ -40,7 +40,7 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<Annotated<ActionFrame>>, anyhow::E
         let output = stream! {
             yield Annotated::from_data(ActionFrame::binary(b"handshake".to_vec()));
             while let Some(frame) = requests.next().await {
-                match (frame.kind, frame.data.as_slice()) {
+                match (frame.kind, frame.data.as_ref()) {
                     (ActionFrameKind::Binary, data) => {
                         let mut reply = b"echo:".to_vec();
                         reply.extend_from_slice(data);
@@ -49,7 +49,7 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<Annotated<ActionFrame>>, anyhow::E
                     (ActionFrameKind::Text, b"close") => {
                         yield Annotated::from_data(ActionFrame {
                             kind: ActionFrameKind::Close,
-                            data: Vec::new(),
+                            data: Default::default(),
                             code: Some(4000),
                             reason: Some("policy closed".to_string()),
                         });
@@ -184,13 +184,10 @@ async fn client_disconnect_stops_the_worker() {
 
 #[tokio::test]
 async fn oversize_message_closes_with_1009_like_the_reference_server() {
-    let oversize = axum::Error::new(std::io::Error::other(
-        "Space limit exceeded: Message too long: 67109888 > 16777216",
-    ));
-    assert!(is_message_too_long(&oversize));
-    assert!(!is_message_too_long(&axum::Error::new(
-        std::io::Error::other("Connection reset without closing handshake")
-    )));
+    let oversize = axum::Error::new(WebSocketError::Capacity(CapacityError::MessageTooLong {
+        size: MAX_CLIENT_MESSAGE_BYTES + 1,
+        max_size: MAX_CLIENT_MESSAGE_BYTES,
+    }));
 
     let outgoing = futures::sink::unfold((), |(), _: Message| async { Ok::<_, axum::Error>(()) });
     tokio::pin!(outgoing);
@@ -206,6 +203,14 @@ async fn oversize_message_closes_with_1009_like_the_reference_server() {
             "frame exceeds limit of 16777216 bytes".to_string()
         ))
     );
+}
+
+#[test]
+fn shared_payload_keeps_worker_msgpack_wire_format() {
+    let frame = ActionFrame::binary(vec![0, 255]);
+    let wire = b"\x82\xa4kind\xa6binary\xa4data\xc4\x02\x00\xff";
+    assert_eq!(rmp_serde::to_vec_named(&frame).unwrap(), wire);
+    assert_eq!(rmp_serde::from_slice::<ActionFrame>(wire).unwrap(), frame);
 }
 
 #[test]
