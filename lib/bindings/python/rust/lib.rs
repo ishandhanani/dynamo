@@ -39,7 +39,6 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_llm::{self as llm_rs};
 use dynamo_model_card::router_config::RouterConfig;
 
 use crate::llm::entrypoint::RouterConfig as PyRouterConfig;
@@ -769,15 +768,16 @@ impl NvtxRange {
 #[pyfunction]
 #[pyo3(text_signature = "(lora_name)")]
 fn lora_name_to_id(lora_name: &str) -> i32 {
-    llm_rs::utils::lora_name_to_id(lora_name)
+    dynamo_lora::lora_name_to_id(lora_name)
 }
 
 /// Resolve the routing-side image-placeholder token id for a model using the
-/// frontend's static per-family logic. Returns `chat_placeholder_token_id` —
-/// the exact id `OpenAIPreprocessor` substitutes `pad_value` over.
+/// frontend's static per-family logic. Returns the exact id
+/// `OpenAIPreprocessor` substitutes `pad_value` over.
 ///
-/// `model_id` is the HF id (used for registry matching); `model_dir` is the
-/// local directory holding the model configs. Returns `None` when the
+/// `model_id` is the HF id (used only in logs; `config.json`'s `model_type`
+/// selects the family); `model_dir` is the local directory holding the model
+/// configs. Returns `None` when the
 /// placeholder, prompt layout, or image-token counter cannot be resolved, so
 /// the worker never enables image-key normalization while the frontend is
 /// limited to text-prefix routing. Request-time frontend gates are preserved
@@ -1512,7 +1512,7 @@ enum ModelInput {
 /// Each worker has exactly one role; values are not combinable. To express
 /// "an encode worker needs Prefill+Decode OR Aggregated", `register_model`
 /// takes `needs` in DNF form (a list of alternative AND-sets). See the Rust
-/// `WorkerType` enum in `lib/llm/src/worker_type.rs` and
+/// `WorkerType` enum in `lib/router/protocol/src/worker_type.rs` and
 /// `docs/proposals/health-disagg-readiness.md`.
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

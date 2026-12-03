@@ -872,6 +872,55 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
 - **Multiple providers:** Repeating the CLI option or listing whitespace-separated environment
   values loads multiple providers. Duplicate provider names are de-duplicated.
 
+### Direct engine mode
+
+In direct mode the frontend connects to engine processes using in-process discovery.
+SGLang uses gRPC and supports the same routing, disaggregation, and request migration as its
+sidecar. See the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md).
+OpenPI uses WebSockets and routes each client session to one policy replica.
+
+<ParamField path="--direct" type="boolean" default="false">
+  Serve the engines listed with `--engine-url` instead of discovering Dynamo workers. Requires at
+  least one `--engine-url`. Direct mode applies only to the HTTP frontend, so it can't be combined
+  with `--interactive` or `--kserve-grpc-server`. The frontend uses in-process discovery, so
+  `--discovery-backend` is ignored.
+
+  Environment variable: `DYN_DIRECT`
+</ParamField>
+
+<ParamField path="--direct-backend" type="string" default="sglang">
+  Select `sglang` for SGLang's Rust server
+  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
+  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
+  serve an engine that reports it.
+
+  ```bash
+  SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
+    --grpc-port 30001 --incremental-streaming-output
+  python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
+  ```
+
+  Select `openpi` for a policy that serves the OpenPI WebSocket protocol.
+
+  Environment variable: `DYN_DIRECT_BACKEND`
+</ParamField>
+
+<ParamField path="--engine-url" type="string" default="[]">
+  For SGLang, supply the gRPC endpoint, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
+  option to list several engines. List one URL per SGLang node: each of a data-parallel node's
+  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each engine reports its own role (aggregated, prefill, or decode), model, and
+  parsers, so aggregated and disaggregated deployments are listed the same way.
+
+  For OpenPI, supply a full `ws://` or `wss://` URL including the policy path.
+  All listed OpenPI URLs serve replicas of the same `--model-name`.
+  Clients connect to `/v1/realtime/robot/openpi`. Use round-robin (default) or random routing.
+  OpenPI dials the selected replica on client connection. An offline URL stays in the configured pool.
+  Requires `--direct`.
+
+  Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
+  command line replaces them.
+</ParamField>
+
 ### Other experimental options
 
 <ParamField path="--enable-anthropic-api" type="boolean" default="false">
@@ -910,7 +959,7 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
 </ParamField>
 
 <ParamField path="--dyn-debug-perf" type="boolean" default="false">
-  Log per-function timing for preprocessing (vllm processor only).
+  Log in-flight request count and preprocessing/post-processing timing (sglang processor only).
 
   Environment variable: `DYN_DEBUG_PERF`
 </ParamField>

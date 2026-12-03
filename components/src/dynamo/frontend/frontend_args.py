@@ -43,6 +43,17 @@ _MAX_SESSION_AFFINITY_TTL_SECS = 31_536_000
 BUILTIN_CHAT_PROCESSORS = ("dynamo", "vllm", "sglang")
 
 
+class _ReplaceEnvList(argparse.Action):
+    """Collect a repeatable flag into a list. The first value on the command
+    line replaces the list from the environment variable; argparse's ``append``
+    would add to it."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = getattr(namespace, self.dest)
+        given = [] if current is self.default else current
+        setattr(namespace, self.dest, [*given, values])
+
+
 def _parse_chat_template_kwargs(value: str) -> Dict[str, Any]:
     parsed = json.loads(value)
     if not isinstance(parsed, dict):
@@ -229,6 +240,9 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
     discovery_backend: str
     request_plane: str
+    direct: bool
+    direct_backend: str
+    engine_urls: list[str]
     response_plane: Optional[str] = None
     event_plane: Optional[str] = None
     chat_processor: str
@@ -325,6 +339,33 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             raise ValueError(
                 f"--migration-limit must be between 0 and {_U32_MAX} (0=disabled)"
             )
+        if self.direct:
+            if not self.engine_urls:
+                raise ValueError("--direct requires at least one --engine-url")
+            if self.interactive or self.kserve_grpc_server:
+                mode_flag = (
+                    "--interactive" if self.interactive else "--kserve-grpc-server"
+                )
+                raise ValueError(
+                    "--direct is only supported by the HTTP frontend, "
+                    f"so it cannot be combined with {mode_flag}"
+                )
+            if self.serve_indexer or self.use_remote_indexer:
+                indexer_flag = (
+                    "--serve-indexer" if self.serve_indexer else "--use-remote-indexer"
+                )
+                # Direct mode's discovery is process-local: no other router can
+                # find a served index, and this one cannot find a remote one.
+                raise ValueError(f"--direct cannot be combined with {indexer_flag}")
+            if self.direct_backend == "openpi" and self.router_mode not in (
+                "round-robin",
+                "random",
+            ):
+                raise ValueError("OpenPI supports --router-mode round-robin or random")
+            # Direct engines are registered in the frontend's own discovery.
+            self.discovery_backend = "mem"
+        elif self.engine_urls:
+            raise ValueError("--engine-url requires --direct")
         if self.migration_max_seq_len is not None and (
             self.migration_max_seq_len < 1 or self.migration_max_seq_len > _U32_MAX
         ):
@@ -759,6 +800,46 @@ class FrontendArgGroup(ArgGroup):
             env=self.env,
         )
 
+        add_negatable_bool_argument(
+            g,
+            flag_name="--direct",
+            env_var="DYN_DIRECT",
+            default=False,
+            help=(
+                "Dial the native endpoints listed with --engine-url. Direct mode uses "
+                "in-process discovery and overrides --discovery-backend. Set --direct explicitly when using DYN_ENGINE_URLS."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--direct-backend",
+            env_var="DYN_DIRECT_BACKEND",
+            default="sglang",
+            choices=["sglang", "openpi"],
+            help=(
+                "Engine family behind --engine-url in --direct mode: SGLang's Rust "
+                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
+                "--incremental-streaming-output, or an OpenPI WebSocket policy."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--engine-url",
+            env_var="DYN_ENGINE_URLS",
+            default=[],
+            dest="engine_urls",
+            action=_ReplaceEnvList,
+            help=(
+                "Repeat for each engine. For SGLang, list one host:port, http:// or grpc:// "
+                "endpoint per node. For OpenPI, use a ws:// or wss:// URL including the "
+                "policy path. DYN_ENGINE_URLS accepts "
+                "whitespace-separated values, and is ignored when --engine-url is given."
+            ),
+            env=self.env,
+        )
+
         add_argument(
             g,
             flag_name="--discovery-backend",
@@ -995,7 +1076,7 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "[EXPERIMENTAL] Enable performance instrumentation for diagnosing preprocessing bottlenecks. "
                 "Logs per-function timing, request concurrency, and hot-path section durations. "
-                "Supported with '--dyn-chat-processor vllm' and '--dyn-chat-processor sglang'."
+                "Supported with '--dyn-chat-processor sglang' only; ignored by other processors."
             ),
             env=self.env,
         )
