@@ -3,14 +3,18 @@
 
 //! The sidecar binary of an engine plugin.
 //!
-//! An engine crate registers its engine types with `register`. Its optional sidecar binary hands
-//! that function to [`plugin_main`], which builds the engine as an
-//! [`EngineHost::Sidecar`] target with the common worker flags as its base configuration and
-//! hosts it in a `Worker`:
+//! An engine crate registers its engine types with `register`, which a direct-mode frontend
+//! uses as it is. The engine's optional sidecar binary fills a registry with the same `register`
+//! and hands it to [`run_plugins`], which is the rest of the binary: it parses the command line,
+//! builds the engine as an [`EngineHost::Sidecar`] target with the common worker flags as its
+//! base configuration, and hosts it in a `Worker` until shutdown. This is the sidecar's
+//! counterpart of the standalone EPP's `run(Some(registry))` for router plugins.
 //!
 //! ```ignore
 //! fn main() -> anyhow::Result<()> {
-//!     dynamo_sidecar_common::plugin_main(dynamo_myengine::plugin::register)
+//!     let mut registry = EnginePluginRegistry::default();
+//!     dynamo_myengine::register(&mut registry)?;
+//!     dynamo_sidecar_common::run_plugins(registry)
 //! }
 //! ```
 //!
@@ -38,43 +42,28 @@ pub struct PluginSidecarArgs {
     #[arg(long, env = "DYN_ENGINE_URL")]
     pub engine_url: String,
 
-    /// The engine type's parameters, as a JSON object.
-    #[arg(long, env = "DYN_ENGINE_PARAMS")]
-    pub engine_params: Option<String>,
-
     #[command(flatten)]
     pub common: CommonArgs,
 }
 
-/// The `main` of an engine plugin's sidecar: [`run_plugin`] over the process arguments, exiting
-/// with clap's code on a command-line error.
-pub fn plugin_main(
-    register: impl FnOnce(&mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError>,
-) -> anyhow::Result<()> {
-    run_plugin(register, std::env::args().collect()).inspect_err(|error| {
+/// Run the sidecar for the engine types in `registry`, from the process's command line: parse
+/// it, resolve the engine type, and host what it builds in a worker until shutdown. Command-line
+/// errors fail before the runtime starts; a command-line error exits with clap's
+/// code, so this is meant to be the end of `main`.
+pub fn run_plugins(registry: EnginePluginRegistry) -> anyhow::Result<()> {
+    run_plugins_from(registry, std::env::args().collect()).inspect_err(|error| {
         if let Some(SidecarStartupError::Cli(cli)) = error.downcast_ref() {
             cli.exit();
         }
     })
 }
 
-/// Register the engine types `register` adds, resolve the one to run, and host it in a worker.
-/// Command-line, registration and parameter errors fail before the runtime starts.
-pub fn run_plugin(
-    register: impl FnOnce(&mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError>,
-    argv: Vec<String>,
-) -> anyhow::Result<()> {
+/// [`run_plugins`] over `argv`, returning a command-line error instead of exiting.
+fn run_plugins_from(registry: EnginePluginRegistry, argv: Vec<String>) -> anyhow::Result<()> {
     let args = PluginSidecarArgs::try_parse_from(argv).map_err(SidecarStartupError::from)?;
-    let mut registry = EnginePluginRegistry::default();
-    register(&mut registry).map_err(startup_error)?;
     let engine_type = engine_type(&registry, args.engine.as_deref())?;
-    let parameters = match &args.engine_params {
-        Some(json) => EngineParameters::from_json(json)
-            .map_err(|error| SidecarStartupError::from(invalid_argument(error.to_string())))?,
-        None => EngineParameters::empty(),
-    };
     let factory = registry
-        .resolve(&engine_type, &parameters)
+        .resolve(&engine_type, &EngineParameters::empty())
         .map_err(startup_error)?;
     let worker = args.common.worker_config();
     let runtime = worker.runtime.clone();
@@ -126,17 +115,15 @@ mod tests {
     }
 
     fn startup_error(names: &'static [&'static str], argv: &[&str]) -> String {
-        let register = |registry: &mut EnginePluginRegistry| {
-            for name in names {
-                registry.register(*name, provider())?;
-            }
-            Ok(())
-        };
+        let mut registry = EnginePluginRegistry::default();
+        for name in names {
+            registry.register(*name, provider()).unwrap();
+        }
         let argv = std::iter::once("sidecar")
             .chain(argv.iter().copied())
             .map(str::to_owned)
             .collect();
-        let error = run_plugin(register, argv).unwrap_err();
+        let error = run_plugins_from(registry, argv).unwrap_err();
         assert!(error.downcast_ref::<SidecarStartupError>().is_some());
         error.to_string()
     }
@@ -160,20 +147,6 @@ mod tests {
             error.contains(r#"unknown engine type "nope"; available: a"#),
             "{error}"
         );
-    }
-
-    #[test]
-    fn parameters_the_engine_type_rejects_fail_before_the_runtime_starts() {
-        let error = startup_error(
-            &["a"],
-            &[
-                "--engine-url",
-                "http://127.0.0.1:1",
-                "--engine-params",
-                r#"{"x": 1}"#,
-            ],
-        );
-        assert!(error.contains("takes no parameters"), "{error}");
     }
 
     #[test]

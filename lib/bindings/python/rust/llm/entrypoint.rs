@@ -908,24 +908,14 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let engine = linked_engine_plugins()?
+    let engine = plugins::host::installed_engine_plugins()
+        .ok_or_else(|| anyhow::anyhow!("no engine plugin registry is installed"))?
         .resolve(&direct.backend, &EngineParameters::empty())
         .map_err(|error| anyhow::anyhow!("--direct-backend: {error}"))?;
     let factory = plugins::host::direct_engine_factory(engine, options);
     let specs = direct_engine_specs(&direct.urls)?;
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
-}
-
-/// The engine plugins linked into this image: the ones Dynamo ships, then the image's catalog.
-/// The shipped ones register first, so a catalog that reuses one of their names fails startup
-/// instead of replacing it.
-fn linked_engine_plugins() -> anyhow::Result<plugins::EnginePluginRegistry> {
-    #[allow(unused_mut)]
-    let mut registry = dynamo_engine_plugins::default_registry();
-    #[cfg(feature = "custom-engine")]
-    dynamo_engine_catalog::register(&mut registry)?;
-    Ok(registry)
 }
 
 /// The namespace direct engines register in: the one this frontend's model
