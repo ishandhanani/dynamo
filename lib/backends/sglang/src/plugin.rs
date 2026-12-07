@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! SGLang as an engine plugin: the `sglang` engine type, for a frontend that dials SGLang
-//! directly and for the plugin sidecar.
+//! directly. The SGLang sidecar keeps its own command line and builds the engine itself.
 
 use std::sync::Arc;
 

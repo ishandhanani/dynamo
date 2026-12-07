@@ -3553,18 +3553,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-plugin-sidecar"
-version = "1.9.0"
-dependencies = [
- "anyhow",
- "clap",
- "dynamo-backend-common",
- "dynamo-engine-catalog",
- "dynamo-engine-plugins",
- "dynamo-sidecar-common",
-]
-
-[[package]]
 name = "dynamo-pool-relay"
 version = "1.9.0"
 dependencies = [

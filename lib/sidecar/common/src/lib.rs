@@ -8,9 +8,11 @@
 pub mod allocator;
 mod args;
 mod error;
+mod plugin;
 mod run;
 
 pub use args::{GrpcTransportArgs, SidecarArgs};
 pub use error::SidecarStartupError;
+pub use plugin::{PluginSidecarArgs, plugin_main, run_plugin};
 
 pub use run::{EngineBootstrapResult, run, run_engine, run_task, run_with_drt};

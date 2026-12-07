@@ -13,13 +13,16 @@ An engine plugin connects Dynamo to an inference engine that runs in its own pro
 | `builtin/` | `dynamo-engine-plugins` | `register` and `default_registry`: lists the engine types Dynamo ships. Each engine owns its `register` in its own crate (`dynamo_sglang::plugin`). |
 | `catalog/` | `dynamo-engine-catalog` | The catalog slot. Its `register` is empty; a custom image replaces this crate to add engine types. |
 
+One crate per engine, with an optional sidecar binary per engine:
+
 ```text
-plugin crate: register(&mut EnginePluginRegistry)
-  "name" -> EngineProvider(&EngineParameters) -> EngineFactory(EngineTarget) -> (EngineKind, WorkerConfig)
-                                                     |                                   |
-                                      --direct frontend (default)          dynamo-plugin-sidecar --engine name
-                                      serve_direct_engines                 Worker: KV events, metrics, admission,
-                                                                           drain, /engine/* routes
+lib/backends/<engine>   engine crate: the engine, and plugin::register
+        |                                   |
+        | listed in builtin/ (or a catalog) | called by its sidecar's main (optional)
+        v                                   v
+frontend --direct --direct-backend <name>   lib/sidecar/<engine>: dynamo-<engine>-sidecar
+serve_direct_engines (the default)          Worker: event-plane KV events and metrics,
+                                            discovery, admission gate, drain, /engine/* routes
 ```
 
 ## Writing an engine plugin
@@ -28,9 +31,16 @@ plugin crate: register(&mut EnginePluginRegistry)
 2. Implement one engine trait: `LLMEngine` (token in, token out), `RawEngine` (JSON in, JSON out), or the experimental `ActionEngine` (bidirectional frames, direct mode only). The trait contracts are in [`../common/AGENTS.md`](../common/AGENTS.md); run the conformance kit (`testing` feature) against an `LLMEngine`.
 3. Add `pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError>`. Its provider parses `EngineParameters` (`expect_none()`, or `deserialize` into a struct with `#[serde(deny_unknown_fields)]`) and returns an `EngineFactory`. `lib/backends/sglang/src/plugin.rs` is the reference.
 4. The factory builds one engine per `EngineTarget`: parse `target.url`, connect, and return the `EngineKind` with `target.worker` updated from what the engine reports. Branch on `target.host` only for what depends on the process the engine is hosted in, such as an address a peer dials.
-5. Link it: add its `register` to `builtin/src/lib.rs` for an engine Dynamo ships, or to a replacement catalog crate for a private image.
+5. Link it for direct mode: add its `register` to `builtin/src/lib.rs` for an engine Dynamo ships, or to a replacement catalog crate for a private image. The frontend then serves `--direct --direct-backend <name> --engine-url <url>`.
+6. Optionally, give it a sidecar binary for the services a worker adds: a crate under `lib/sidecar/<engine>` whose `main` is one call. `plugin_main` takes `--engine-url`, `--engine-params` (JSON) and the common worker flags, and builds the engine as an `EngineHost::Sidecar` target; `--engine` is needed only when `register` adds more than one type.
 
-The same plugin serves both hosts. `--direct --direct-backend <name> --engine-url <url>` on the frontend is the default. `dynamo-plugin-sidecar --engine <name> --engine-url <url>` (or `dynamo-sidecar plugin ...`) hosts it in a worker for the services a worker adds.
+   ```rust
+   fn main() -> anyhow::Result<()> {
+       dynamo_sidecar_common::plugin_main(dynamo_myengine::plugin::register)
+   }
+   ```
+
+   An engine that needs its own flags writes its own `Args` and calls `dynamo_sidecar_common::run`, as `lib/sidecar/sglang` does.
 
 ## Rules
 
@@ -43,6 +53,6 @@ The same plugin serves both hosts. `--direct --direct-backend <name> --engine-ur
 ```bash
 cargo test -p dynamo-engine-plugins --lib
 cargo test -p dynamo-backend-common --lib plugins
-cargo test -p dynamo-plugin-sidecar --lib
+cargo test -p dynamo-sidecar-common --lib plugin   # plugin_main
 cargo test -p dynamo-llm --test direct_engines    # the direct host, built through the registry
 ```
