@@ -16,6 +16,7 @@ use pyo3_async_runtimes::TaskLocals;
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
+use dynamo_backend_common::plugins::{self, EngineParameters, host::EnginePluginRegistryHostExt};
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
@@ -907,13 +908,24 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let factory = match direct.backend.as_str() {
-        "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
-    };
+    let engine = linked_engine_plugins()?
+        .resolve(&direct.backend, &EngineParameters::empty())
+        .map_err(|error| anyhow::anyhow!("--direct-backend: {error}"))?;
+    let factory = plugins::host::direct_engine_factory(engine, options);
     let specs = direct_engine_specs(&direct.urls)?;
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
+}
+
+/// The engine plugins linked into this image: the ones Dynamo ships, then the image's catalog.
+/// The shipped ones register first, so a catalog that reuses one of their names fails startup
+/// instead of replacing it.
+fn linked_engine_plugins() -> anyhow::Result<plugins::EnginePluginRegistry> {
+    #[allow(unused_mut)]
+    let mut registry = dynamo_engine_plugins::default_registry();
+    #[cfg(feature = "custom-engine")]
+    dynamo_engine_catalog::register(&mut registry)?;
+    Ok(registry)
 }
 
 /// The namespace direct engines register in: the one this frontend's model
