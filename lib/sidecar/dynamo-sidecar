@@ -14,6 +14,7 @@ Engines:
   trtllm   Run the TensorRT-LLM sidecar
   triton   Run the Triton Inference Server sidecar
   lpx      Run the LPX sidecar
+  plugin   Run the plugin sidecar, which hosts any linked engine plugin (--engine NAME)
 EOF
 }
 
@@ -39,6 +40,10 @@ case "$engine" in
     lpx)
         shift
         exec dynamo-lpx-sidecar "$@"
+        ;;
+    plugin)
+        shift
+        exec dynamo-plugin-sidecar "$@"
         ;;
     help | -h | --help)
         usage

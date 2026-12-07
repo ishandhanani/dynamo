@@ -238,6 +238,7 @@ areas:
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md
   - lib/sidecar/common/
+  - lib/sidecar/plugin/
   - lib/sidecar/testkit/
   - lib/bindings/
   - lib/bindings/python/

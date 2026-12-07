@@ -19,6 +19,7 @@ For SGLang, vLLM, TensorRT-LLM, LPX and Triton, the code that translates is the 
 | `common/` | Code shared by all sidecar binaries: the command line, the runner and jemalloc. The engine connection is `dynamo_backend_common::transport` |
 | `vllm/`, `sglang/`, `trtllm/`, `lpx/`, `triton/` | One crate per engine |
 | `../backends/vllm/`, `../backends/sglang/`, `../backends/trtllm/`, `../backends/lpx/`, `../backends/triton/` | The vLLM, SGLang, TensorRT-LLM, LPX and Triton engines that their sidecar crates host |
+| `plugin/` | `dynamo-plugin-sidecar`: hosts any linked engine plugin (`--engine NAME`) in a worker. See [`../backends/plugins/AGENTS.md`](../backends/plugins/AGENTS.md) |
 | `testkit/` | Shared CPU integration tests: real sidecars against fake engines |
 | `SUPPORT_NOTES.md` | User-visible limits; update it when you add or remove one |
 

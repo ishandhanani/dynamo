@@ -78,6 +78,7 @@ members = [
     "lib/mocker/servers/sglang",
     "lib/sidecar/trtllm",
     "lib/sidecar/lpx",
+    "lib/sidecar/plugin",
     "lib/mocker/servers/trtllm",
     "lib/bindings/python/codegen",
     "deploy/inference-gateway/ext-proc",
