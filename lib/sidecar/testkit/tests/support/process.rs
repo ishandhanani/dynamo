@@ -84,6 +84,12 @@ impl Environment {
         }
     }
 
+    /// Where file discovery keeps its records, for a child process that registers itself.
+    #[allow(dead_code)] // the engine plugin suite only
+    pub fn discovery_dir(&self) -> PathBuf {
+        self.root.path().join("discovery")
+    }
+
     pub fn endpoint(&self, component: &str) -> Endpoint {
         self.runtime
             .namespace(&self.namespace)

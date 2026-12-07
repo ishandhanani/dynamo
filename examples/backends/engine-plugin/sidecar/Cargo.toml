@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-example-toy-engine-sidecar"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Engine plugin example: the toy engine's optional sidecar, which hosts the plugin in a Dynamo worker"
+
+[[bin]]
+name = "dynamo-example-toy-engine-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+dynamo-backend-common = { workspace = true }
+dynamo-example-toy-engine-plugin = { path = "../plugin" }
+dynamo-sidecar-common = { workspace = true }
+
+anyhow = { workspace = true }

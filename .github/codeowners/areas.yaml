@@ -234,6 +234,7 @@ areas:
   - lib/backends/common/
   - lib/backends/common/examples/
   - lib/backends/plugins/
+  - examples/backends/engine-plugin/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md
