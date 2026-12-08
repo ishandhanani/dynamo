@@ -35,6 +35,7 @@ dynamo-kv-hints = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 dynamo-session-affinity = { workspace = true }
+dynamo-state-sync-core = { workspace = true }
 dynamo-worker-selection = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-tokens = { workspace = true }

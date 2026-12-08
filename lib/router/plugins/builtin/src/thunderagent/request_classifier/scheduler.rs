@@ -14,23 +14,46 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
+use dynamo_kv_router::plugins::experimental::state_sync::HlcVersion;
 use dynamo_kv_router::plugins::request_classifier::*;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::super::ThunderAgentConfig;
 use super::ThunderAgentError;
 use super::capacity::WorkerCapacitySnapshot;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProgramStatus {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ProgramStatus {
     Reasoning,
     Acting,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ProgramLifecycle {
     Active,
     Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProgramWireEvent {
+    pub(crate) session_id: String,
+    pub(crate) version: HlcVersion,
+    pub(crate) state: ProgramWireState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ProgramWireState {
+    Live {
+        status: ProgramStatus,
+        lifecycle: ProgramLifecycle,
+        assigned_worker: Option<WorkerWithDpRank>,
+        token_total: usize,
+        step_count: usize,
+        marked_for_pause: bool,
+        acting_age_ms: Option<u64>,
+    },
+    Tombstone,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +71,7 @@ pub(crate) struct Program {
     pub(crate) step_count: usize,
     marked_for_pause: bool,
     acting_since: Option<Instant>,
+    version: HlcVersion,
 }
 
 impl Program {
@@ -62,8 +86,27 @@ impl Program {
             step_count: 1,
             marked_for_pause: false,
             acting_since: None,
+            version: HlcVersion::default(),
         }
     }
+
+    fn to_wire_state(&self, now: Instant) -> ProgramWireState {
+        ProgramWireState::Live {
+            status: self.status,
+            lifecycle: self.lifecycle,
+            assigned_worker: self.assigned_worker,
+            token_total: current_token_total(self),
+            step_count: self.step_count,
+            marked_for_pause: self.marked_for_pause,
+            acting_age_ms: self
+                .acting_since
+                .map(|since| duration_to_u64_ms(now.saturating_duration_since(since))),
+        }
+    }
+}
+
+fn duration_to_u64_ms(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +203,9 @@ pub(crate) struct State {
     /// refused without walking the ranks, so a gate wake costs O(held lanes), not O(held
     /// lanes x ranks).
     room_cache: Option<RoomCache>,
+    sync_enabled: bool,
+    dirty_programs: HashSet<String>,
+    tombstones: HashMap<String, (HlcVersion, Instant)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,7 +219,12 @@ struct RoomCache {
 }
 
 impl State {
+    #[cfg(test)]
     pub(crate) fn new(config: ThunderAgentConfig) -> Self {
+        Self::new_with_sync(config, false)
+    }
+
+    pub(crate) fn new_with_sync(config: ThunderAgentConfig, sync_enabled: bool) -> Self {
         Self {
             config,
             programs: HashMap::new(),
@@ -188,6 +239,142 @@ impl State {
             capacity_snapshot_id: None,
             usage_version: 0,
             room_cache: None,
+            sync_enabled,
+            dirty_programs: HashSet::new(),
+            tombstones: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn drain_sync_events(
+        &mut self,
+        mut next_version: impl FnMut() -> HlcVersion,
+        now: Instant,
+    ) -> Vec<ProgramWireEvent> {
+        if !self.sync_enabled || self.dirty_programs.is_empty() {
+            return Vec::new();
+        }
+        let retention = self.config.session_retention();
+        self.tombstones
+            .retain(|_, (_, expires_at)| *expires_at > now);
+        let dirty: Vec<String> = self.dirty_programs.drain().collect();
+        dirty
+            .into_iter()
+            .map(|session_id| {
+                let version = next_version();
+                if let Some(program) = self.programs.get_mut(&session_id) {
+                    program.version = version;
+                    self.tombstones.remove(&session_id);
+                    let state = program.to_wire_state(now);
+                    ProgramWireEvent {
+                        session_id,
+                        version,
+                        state,
+                    }
+                } else {
+                    self.tombstones
+                        .insert(session_id.clone(), (version, now + retention));
+                    ProgramWireEvent {
+                        session_id,
+                        version,
+                        state: ProgramWireState::Tombstone,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn export_snapshot(&self, now: Instant) -> Vec<ProgramWireEvent> {
+        let retention = self.config.session_retention();
+        let mut events = Vec::with_capacity(self.programs.len() + self.tombstones.len());
+        for (session_id, program) in &self.programs {
+            let expired = program.status == ProgramStatus::Acting
+                && !self.in_flight.contains_key(session_id)
+                && !self.queued.contains_key(session_id)
+                && program
+                    .acting_since
+                    .is_some_and(|since| since + retention <= now);
+            if expired {
+                continue;
+            }
+            events.push(ProgramWireEvent {
+                session_id: session_id.clone(),
+                version: program.version,
+                state: program.to_wire_state(now),
+            });
+        }
+        for (session_id, &(version, expires_at)) in &self.tombstones {
+            if expires_at > now {
+                events.push(ProgramWireEvent {
+                    session_id: session_id.clone(),
+                    version,
+                    state: ProgramWireState::Tombstone,
+                });
+            }
+        }
+        events
+    }
+
+    pub(crate) fn apply_remote_event(&mut self, event: ProgramWireEvent, now: Instant) -> bool {
+        let retention = self.config.session_retention();
+        self.tombstones
+            .retain(|_, (_, expires_at)| *expires_at > now);
+
+        let current_version = self
+            .programs
+            .get(&event.session_id)
+            .map(|program| program.version)
+            .into_iter()
+            .chain(
+                self.tombstones
+                    .get(&event.session_id)
+                    .map(|(version, _)| *version),
+            )
+            .max();
+        if current_version.is_some_and(|cur| event.version <= cur) {
+            return false;
+        }
+
+        match event.state {
+            ProgramWireState::Live {
+                status,
+                lifecycle,
+                assigned_worker,
+                token_total,
+                step_count,
+                marked_for_pause,
+                acting_age_ms,
+            } => {
+                self.tombstones.remove(&event.session_id);
+                let existing_progress = self
+                    .programs
+                    .get(&event.session_id)
+                    .and_then(|program| program.request_progress.clone());
+                let program = Program {
+                    status,
+                    lifecycle,
+                    assigned_worker,
+                    token_total,
+                    request_progress: existing_progress,
+                    booked_charge: None,
+                    step_count,
+                    marked_for_pause,
+                    acting_since: acting_age_ms
+                        .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now)),
+                    version: event.version,
+                };
+                self.remove_program_inner(&event.session_id, false);
+                self.insert_program_inner(event.session_id.clone(), program, false);
+                self.schedule_retention_expiry(&event.session_id, now);
+                true
+            }
+            ProgramWireState::Tombstone => {
+                let removed = self
+                    .remove_program_inner(&event.session_id, false)
+                    .is_some();
+                self.tombstones
+                    .insert(event.session_id, (event.version, now + retention));
+                removed
+            }
         }
     }
 
@@ -764,6 +951,9 @@ impl State {
         } else {
             self.paused_programs.remove(session_id);
         }
+        if self.sync_enabled {
+            self.dirty_programs.insert(session_id.to_owned());
+        }
         Some(result)
     }
 
@@ -788,7 +978,11 @@ impl State {
         }
     }
 
-    fn insert_program(&mut self, session_id: String, mut program: Program) {
+    fn insert_program(&mut self, session_id: String, program: Program) {
+        self.insert_program_inner(session_id, program, true);
+    }
+
+    fn insert_program_inner(&mut self, session_id: String, mut program: Program, mark_dirty: bool) {
         let charge = program_charge(&self.config, &program);
         program.booked_charge = charge;
         let indexed = indexed_worker(&program);
@@ -799,23 +993,33 @@ impl State {
         self.programs.insert(session_id.clone(), program);
         self.add_charge(charge);
         if paused {
-            self.paused_programs.insert(session_id);
+            self.paused_programs.insert(session_id.clone());
+        }
+        if mark_dirty && self.sync_enabled {
+            self.dirty_programs.insert(session_id);
         }
     }
 
     fn remove_program(&mut self, session_id: &str) -> Option<Program> {
+        self.remove_program_inner(session_id, true)
+    }
+
+    fn remove_program_inner(&mut self, session_id: &str, mark_dirty: bool) -> Option<Program> {
         let mut program = self.programs.remove(session_id)?;
         self.marked_for_pause -= usize::from(program.marked_for_pause);
         let charge = program.booked_charge.take();
         self.subtract_charge(charge);
         self.unindex(indexed_worker(&program), session_id);
         self.paused_programs.remove(session_id);
+        if mark_dirty && self.sync_enabled {
+            self.dirty_programs.insert(session_id.to_owned());
+        }
         Some(program)
     }
 
     fn replace_program(&mut self, session_id: String, program: Program) {
-        self.remove_program(&session_id);
-        self.insert_program(session_id, program);
+        self.remove_program_inner(&session_id, false);
+        self.insert_program_inner(session_id, program, true);
     }
 
     /// Resumes paused programs into the room under the resume ceiling: the smallest first when
@@ -1102,7 +1306,7 @@ impl State {
         }
         self.next_retention_expiry = next_expiry;
         for session_id in &expired {
-            self.remove_program(session_id);
+            self.remove_program_inner(session_id, false);
         }
         !expired.is_empty()
     }

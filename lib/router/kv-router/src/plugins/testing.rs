@@ -82,6 +82,7 @@ use dynamo_scheduler::host::{
 };
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::{BusyThresholds, WorkerLoadProjection};
+pub use dynamo_state_sync_core::InMemoryReplicaCluster;
 use dynamo_worker_selection::{
     SelectionConfig, WorkerInputRows, WorkerSelectionPolicy, WorkerSelectionPolicyContext,
     WorkerSelectionPolicyError,

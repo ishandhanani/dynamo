@@ -21,11 +21,14 @@ use async_trait::async_trait;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
 };
+use dynamo_kv_router::plugins::experimental::state_sync::{
+    ReplicaBus, StateSyncEvent, StateSyncHandle, StateSyncTopic,
+};
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
 use thiserror::Error;
 
-use self::scheduler::{RequestRegistration, State};
+use self::scheduler::{ProgramWireEvent, ProgramWireState, RequestRegistration, State};
 use super::{ConfigError, ThunderAgentConfig};
 
 /// How long one capacity snapshot serves gate checks before it is rebuilt from the host's
@@ -59,10 +62,15 @@ fn classifier_provider(
         .map_err(|error| RequestClassifierProviderError::new(error.to_string()))?;
 
     Ok(Arc::new(move |context| {
+        let replica_bus = context.replica_bus().cloned();
         let capacity_provider = capacity_provider(context);
         Box::new(
-            ThunderAgentClassifier::new(config.clone(), capacity_provider)
-                .expect("ThunderAgent configuration was validated during catalog resolution"),
+            ThunderAgentClassifier::new_with_replica_bus(
+                config.clone(),
+                capacity_provider,
+                replica_bus,
+            )
+            .expect("ThunderAgent configuration was validated during catalog resolution"),
         )
     }))
 }
@@ -93,9 +101,64 @@ struct Inner {
     capacity_provider: Arc<dyn WorkerCapacityProvider>,
     capacity_cache: Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>,
     recheck: OnceLock<DispatchRecheck>,
+    sync: OnceLock<StateSyncHandle<ProgramWireEvent>>,
+    retention: Duration,
 }
 
 impl Inner {
+    fn drain_and_flush_sync(&self, events: Vec<ProgramWireEvent>) {
+        let Some(sync) = self.sync.get() else {
+            return;
+        };
+        for event in events {
+            let result = match event.state {
+                ProgramWireState::Live { .. } => {
+                    sync.try_upsert(event.session_id.as_bytes(), &event, Some(self.retention))
+                }
+                ProgramWireState::Tombstone => {
+                    sync.try_delete(event.session_id.as_bytes(), &event, Some(self.retention))
+                }
+            };
+            if let Err(error) = result {
+                tracing::trace!(target: "thunderagent", %error, "dropped best-effort ThunderAgent sync update");
+            }
+        }
+    }
+
+    fn apply_remote_event(&self, event: StateSyncEvent<ProgramWireEvent>) {
+        let Some(sync) = self.sync.get() else {
+            return;
+        };
+        let now = Instant::now();
+        let changed = match event {
+            StateSyncEvent::Delta { item, .. } => {
+                sync.observe_version(item.version);
+                self.state.lock().apply_remote_event(item, now)
+            }
+            StateSyncEvent::Snapshot { items, .. } => {
+                let mut state = self.state.lock();
+                let mut any = false;
+                for item in items {
+                    sync.observe_version(item.version);
+                    any |= state.apply_remote_event(item, now);
+                }
+                any
+            }
+            StateSyncEvent::SequenceGap { source_id, missing } => {
+                tracing::warn!(
+                    target: "thunderagent",
+                    source_id,
+                    missing,
+                    "ThunderAgent state-sync source skipped envelopes"
+                );
+                false
+            }
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
     fn capacities(&self) -> Arc<WorkerCapacitySnapshot> {
         let now = Instant::now();
         let mut cache = self.capacity_cache.lock();
@@ -127,16 +190,25 @@ impl Inner {
         // The snapshot is taken before the ledger lock, so a cache miss, O(workers), does
         // not hold up the actor's `check`.
         let capacities = self.capacities();
-        let telemetry = {
+        let now = Instant::now();
+        let (changed, telemetry, sync_events) = {
             let mut state = self.state.lock();
             if !state.requests.contains_key(request_id) {
                 return;
             }
-            if !state.on_event(event, &capacities, Instant::now()) {
-                return;
-            }
-            debug_enabled.then(|| state.telemetry())
+            let changed = state.on_event(event, &capacities, now);
+            let sync_events = self
+                .sync
+                .get()
+                .map(|sync| state.drain_sync_events(|| sync.next_version(), now))
+                .unwrap_or_default();
+            let telemetry = (changed && debug_enabled).then(|| state.telemetry());
+            (changed, telemetry, sync_events)
         };
+        self.drain_and_flush_sync(sync_events);
+        if !changed {
+            return;
+        }
         self.notify();
         if let Some(telemetry) = telemetry {
             tracing::debug!(
@@ -159,25 +231,67 @@ pub struct ThunderAgentClassifier {
 }
 
 impl ThunderAgentClassifier {
+    #[cfg(test)]
     pub fn new(
         config: ThunderAgentConfig,
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Result<Self, ConfigError> {
+        Self::new_with_replica_bus(config, capacity_provider, None)
+    }
+
+    pub fn new_with_replica_bus(
+        config: ThunderAgentConfig,
+        capacity_provider: Arc<dyn WorkerCapacityProvider>,
+        replica_bus: Option<Arc<dyn ReplicaBus>>,
+    ) -> Result<Self, ConfigError> {
         config.validate()?;
+        let retention = config.session_retention();
+        let sync_enabled = replica_bus.is_some();
         tracing::info!(
             target: "thunderagent",
             resume_timeout_seconds = config.resume_timeout_seconds,
             max_tracked_requests = config.max_tracked_requests,
+            replica_sync = sync_enabled,
             "ThunderAgent admission enabled"
         );
-        Ok(Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State::new(config)),
-                capacity_provider,
-                capacity_cache: Mutex::new(None),
-                recheck: OnceLock::new(),
-            }),
-        })
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State::new_with_sync(config, sync_enabled)),
+            capacity_provider,
+            capacity_cache: Mutex::new(None),
+            recheck: OnceLock::new(),
+            sync: OnceLock::new(),
+            retention,
+        });
+        if let Some(bus) = replica_bus {
+            let topic = StateSyncTopic::plugin("thunderagent", "programs.v1")
+                .expect("static ThunderAgent topic is valid");
+            let weak_snap = Arc::downgrade(&inner);
+            let snapshot_provider = Arc::new(move || {
+                weak_snap
+                    .upgrade()
+                    .map(|inner| inner.state.lock().export_snapshot(Instant::now()))
+                    .unwrap_or_default()
+            });
+            let weak_recv = Arc::downgrade(&inner);
+            let on_event = Arc::new(move |event| {
+                if let Some(inner) = weak_recv.upgrade() {
+                    inner.apply_remote_event(event);
+                }
+            });
+            match StateSyncHandle::open(bus.as_ref(), topic, Some(snapshot_provider), on_event) {
+                Ok(handle) => {
+                    let _ = inner.sync.set(handle);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thunderagent",
+                        %error,
+                        "failed to open ThunderAgent state-sync handle; continuing local-only"
+                    );
+                }
+            }
+        }
+        Ok(Self { inner })
     }
 }
 
@@ -253,11 +367,19 @@ impl DispatchGate for ThunderAgentGate {
             return;
         };
         let capacities = self.inner.capacities();
-        let changed =
-            self.inner
-                .state
-                .lock()
-                .dispatched(request_id, target, &capacities, Instant::now());
+        let now = Instant::now();
+        let (changed, sync_events) = {
+            let mut state = self.inner.state.lock();
+            let changed = state.dispatched(request_id, target, &capacities, now);
+            let sync_events = self
+                .inner
+                .sync
+                .get()
+                .map(|sync| state.drain_sync_events(|| sync.next_version(), now))
+                .unwrap_or_default();
+            (changed, sync_events)
+        };
+        self.inner.drain_and_flush_sync(sync_events);
         if changed {
             self.inner.notify();
         }
@@ -465,5 +587,185 @@ mod tests {
                 target: Some(WorkerWithDpRank::new(1, 0))
             }
         );
+    }
+
+    #[tokio::test]
+    async fn state_sync_handle_replicates_programs_without_duplicate_map() {
+        use dynamo_kv_router::plugins::testing::InMemoryReplicaCluster;
+
+        let cluster = InMemoryReplicaCluster::new();
+        let make_router = |replica_id: u64| {
+            let bus = cluster.new_replica_with_id(replica_id);
+            let ctx = RequestClassifierContext::new(16, move || {
+                vec![
+                    WorkerInfo::new(
+                        WorkerWithDpRank::new(1, 0),
+                        WorkerCapacity::new(None, Some(100)),
+                    ),
+                    WorkerInfo::new(
+                        WorkerWithDpRank::new(2, 0),
+                        WorkerCapacity::new(None, Some(100)),
+                    ),
+                ]
+            })
+            .with_replica_bus(bus);
+            let provider = capacity_provider(ctx.clone());
+            ThunderAgentClassifier::new_with_replica_bus(
+                config(),
+                provider,
+                ctx.replica_bus().cloned(),
+            )
+            .unwrap()
+        };
+
+        let mut router_a = make_router(1);
+        let mut router_b = make_router(2);
+        let gate_a = router_a.dispatch_gate().unwrap();
+        let gate_b = router_b.dispatch_gate().unwrap();
+        let session = SessionContext::new("sess-42".into(), None, None, None);
+
+        // Turn 1 runs on router A -> pinned to worker 1.
+        assert!(classify(&mut router_a, session_request("req-1", "sess-42", 120)).is_ok());
+        let h1 = head("req-1", &session, 120);
+        let target_a = match gate_a.check(&h1) {
+            DispatchDecision::Go { target } => target.expect("target worker"),
+            other => panic!("expected Go, got {other:?}"),
+        };
+        gate_a.dispatched(&h1, Some(target_a));
+        router_a
+            .on_event(ClassifyEvent::Sent {
+                request_id: "req-1".to_owned(),
+                worker: target_a,
+            })
+            .await;
+        router_a
+            .on_event(ClassifyEvent::Completed {
+                request_id: "req-1".to_owned(),
+                worker: target_a,
+                context_tokens: Some(150),
+            })
+            .await;
+
+        // Router B observes the replicated program state directly in its single `State.programs`.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if router_b
+                    .inner
+                    .state
+                    .lock()
+                    .programs
+                    .get("sess-42")
+                    .and_then(|p| p.assigned_worker)
+                    == Some(target_a)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("router B should receive replicated program state");
+
+        // Turn 2 on router B preserves worker affinity and bumps step_count to 2.
+        assert!(classify(&mut router_b, session_request("req-2", "sess-42", 180)).is_ok());
+        let h2 = head("req-2", &session, 180);
+        assert_eq!(
+            gate_b.check(&h2),
+            DispatchDecision::Go {
+                target: Some(target_a)
+            }
+        );
+        gate_b.dispatched(&h2, Some(target_a));
+        router_b
+            .on_event(ClassifyEvent::Sent {
+                request_id: "req-2".to_owned(),
+                worker: target_a,
+            })
+            .await;
+        router_b
+            .on_event(ClassifyEvent::Completed {
+                request_id: "req-2".to_owned(),
+                worker: target_a,
+                context_tokens: Some(220),
+            })
+            .await;
+
+        // Wait for router A to observe step_count == 2 before late-joining router C snapshots.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if router_a
+                    .inner
+                    .state
+                    .lock()
+                    .programs
+                    .get("sess-42")
+                    .is_some_and(|p| p.step_count == 2)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("router A should observe turn 2");
+
+        // Router C joins late and catches up via snapshot.
+        let router_c = make_router(3);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if router_c
+                    .inner
+                    .state
+                    .lock()
+                    .programs
+                    .get("sess-42")
+                    .is_some_and(|p| p.assigned_worker == Some(target_a) && p.step_count == 2)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("router C should recover sess-42 via snapshot");
+
+        // Final turn completes on router B -> tombstone removes sess-42 everywhere.
+        let final_session = SessionContext::new("sess-42".into(), None, Some(true), None);
+        let final_req = classify_request(240, Some("req-3"), Some(final_session.clone()), None);
+        assert!(classify(&mut router_b, final_req).is_ok());
+        let h3 = head("req-3", &final_session, 240);
+        assert_eq!(
+            gate_b.check(&h3),
+            DispatchDecision::Go {
+                target: Some(target_a)
+            }
+        );
+        gate_b.dispatched(&h3, Some(target_a));
+        router_b
+            .on_event(ClassifyEvent::Sent {
+                request_id: "req-3".to_owned(),
+                worker: target_a,
+            })
+            .await;
+        router_b
+            .on_event(ClassifyEvent::Completed {
+                request_id: "req-3".to_owned(),
+                worker: target_a,
+                context_tokens: Some(260),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let cleared_a = !router_a.inner.state.lock().programs.contains_key("sess-42");
+                let cleared_c = !router_c.inner.state.lock().programs.contains_key("sess-42");
+                if cleared_a && cleared_c {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("tombstone should clear sess-42 on peers");
     }
 }
