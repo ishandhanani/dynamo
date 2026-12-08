@@ -28,6 +28,6 @@ pub use dynamo_worker_selection::experimental::decode_progress;
 /// Multi-replica state synchronization for stateful router plugins.
 pub mod state_sync {
     pub use dynamo_state_sync_core::{
-        HlcVersion, ReplicaBus, StateSyncEvent, StateSyncHandle, StateSyncTopic,
+        HlcVersion, ReplicaBus, StateSyncContext, StateSyncEvent, StateSyncHandle, StateSyncTopic,
     };
 }

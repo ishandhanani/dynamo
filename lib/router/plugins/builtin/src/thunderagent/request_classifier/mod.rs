@@ -22,7 +22,7 @@ use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
 };
 use dynamo_kv_router::plugins::experimental::state_sync::{
-    ReplicaBus, StateSyncEvent, StateSyncHandle, StateSyncTopic,
+    ReplicaBus, StateSyncContext, StateSyncEvent, StateSyncHandle, StateSyncTopic,
 };
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
@@ -125,21 +125,18 @@ impl Inner {
         }
     }
 
-    fn apply_remote_event(&self, event: StateSyncEvent<ProgramWireEvent>) {
-        let Some(sync) = self.sync.get() else {
-            return;
-        };
+    fn apply_remote_event(&self, ctx: &StateSyncContext, event: StateSyncEvent<ProgramWireEvent>) {
         let now = Instant::now();
         let changed = match event {
             StateSyncEvent::Delta { item, .. } => {
-                sync.observe_version(item.version);
+                ctx.observe_version(item.version);
                 self.state.lock().apply_remote_event(item, now)
             }
             StateSyncEvent::Snapshot { items, .. } => {
                 let mut state = self.state.lock();
                 let mut any = false;
                 for item in items {
-                    sync.observe_version(item.version);
+                    ctx.observe_version(item.version);
                     any |= state.apply_remote_event(item, now);
                 }
                 any
@@ -273,9 +270,9 @@ impl ThunderAgentClassifier {
                     .unwrap_or_default()
             });
             let weak_recv = Arc::downgrade(&inner);
-            let on_event = Arc::new(move |event| {
+            let on_event = Arc::new(move |ctx: &StateSyncContext, event| {
                 if let Some(inner) = weak_recv.upgrade() {
-                    inner.apply_remote_event(event);
+                    inner.apply_remote_event(ctx, event);
                 }
             });
             match StateSyncHandle::open(bus.as_ref(), topic, Some(snapshot_provider), on_event) {
