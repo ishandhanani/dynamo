@@ -38,10 +38,6 @@ dynamo-trtllm-sidecar = { path = "../trtllm" }
 dynamo-trtllm-mocker = { path = "../../mocker/servers/trtllm" }
 dynamo-lpx = { workspace = true }
 dynamo-lpx-sidecar = { path = "../lpx" }
-# The engine plugin example: its toy engine and the plugin, served directly and by the
-# example's sidecar binary (build `dynamo-example-toy-engine-sidecar` alongside).
-dynamo-example-toy-engine = { path = "../../../examples/backends/engine-plugin/toy-engine" }
-dynamo-example-toy-engine-plugin = { path = "../../../examples/backends/engine-plugin/plugin" }
 tokio-stream = { workspace = true, features = ["net"] }
 tonic-v14 = { workspace = true }
 tonic-health-v14 = { workspace = true }
