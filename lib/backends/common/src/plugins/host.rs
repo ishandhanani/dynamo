@@ -20,17 +20,25 @@ static INSTALLED: OnceLock<EnginePluginRegistry> = OnceLock::new();
 /// Install the engine plugins a process links, once, at its startup: the Python extension
 /// installs the shipped engines and the image's catalog when it is imported, as it does its
 /// router plugins. Returns `false`, and changes nothing, if a registry is already installed.
-pub fn install_engine_plugins(registry: EnginePluginRegistry) -> bool {
+pub fn install_engine_plugin_registry(registry: EnginePluginRegistry) -> bool {
     INSTALLED.set(registry).is_ok()
 }
 
 /// The installed engine plugins, if a registry was installed.
-pub fn installed_engine_plugins() -> Option<&'static EnginePluginRegistry> {
+pub fn engine_plugin_registry() -> Option<&'static EnginePluginRegistry> {
     INSTALLED.get()
 }
 
-/// Startup resolution of a registered engine type, for hosts.
-pub trait EnginePluginRegistryHostExt {
+mod sealed {
+    /// Only the registry implements the host extension, so plugin crates cannot.
+    pub trait Sealed {}
+
+    impl Sealed for crate::plugins::EnginePluginRegistry {}
+}
+
+/// Startup resolution of a registered engine type, for hosts. Sealed: only
+/// [`EnginePluginRegistry`] implements it.
+pub trait EnginePluginRegistryHostExt: sealed::Sealed {
     /// The factory the engine type `name` builds with `parameters`, for `host`. An engine type
     /// that does not list `host` is refused.
     fn resolve(

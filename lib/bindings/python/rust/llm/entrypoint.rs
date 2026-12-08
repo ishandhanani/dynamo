@@ -908,7 +908,7 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let engine = plugins::host::installed_engine_plugins()
+    let engine = plugins::host::engine_plugin_registry()
         .ok_or_else(|| anyhow::anyhow!("no engine plugin registry is installed"))?
         .resolve(
             plugins::EngineHost::Direct,

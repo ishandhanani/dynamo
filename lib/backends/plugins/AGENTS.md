@@ -36,7 +36,7 @@ serve_direct_engines (the default)          Worker: event-plane KV events and me
 
 `lib/backends/sglang/src/plugin.rs` is the reference: SGLang supports both hosts.
 
-The frontend installs the shipped engine types and the image's catalog when the Python extension is imported (`plugins::host::install_engine_plugins`), beside its router plugins, and resolves `--direct-backend` from that registry. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
+The frontend installs the shipped engine types and the image's catalog when the Python extension is imported (`plugins::host::install_engine_plugin_registry`), beside its router plugins, and resolves `--direct-backend` from that registry. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
 
 ## Rules
 
