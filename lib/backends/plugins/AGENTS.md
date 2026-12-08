@@ -10,7 +10,7 @@ An engine plugin connects Dynamo to an inference engine that runs in its own pro
 | Path | Crate | Contents |
 |------|-------|----------|
 | `../common/src/plugins.rs` | `dynamo-backend-common` | The plugin API: `EnginePluginRegistry`, `EngineProvider`, `EngineFactory`, `EngineTarget`, `EngineHost`, `EngineParameters`. `plugins::host` holds what only a host names. |
-| `builtin/` | `dynamo-engine-plugins` | `register` and `default_registry`: lists the engine types Dynamo ships. Each engine owns its `register` in its own crate (`dynamo_sglang::plugin`). |
+| `builtin/` | `dynamo-engine-plugins` | `register` and `default_registry`: lists the engine types Dynamo ships. Each engine owns its `register` in its own crate (`dynamo_sglang::plugin`, `dynamo_vllm::plugin`, `dynamo_lpx::plugin`). |
 | `catalog/` | `dynamo-engine-catalog` | The catalog slot. Its `register` is empty; a custom image replaces this crate to add engine types. |
 
 One crate per engine, with an optional sidecar binary per engine:

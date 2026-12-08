@@ -65,8 +65,12 @@ pub fn direct_engine_factory(
     options: DirectEngineOptions,
 ) -> DirectEngineFactory {
     Arc::new(move |spec: &DirectEngineSpec| {
+        // The frontend's `--model-path` reaches the plugin as the worker's model, for an engine
+        // that cannot report a path this host can load the tokenizer from. An engine that
+        // reports one replaces it, and `apply` below falls back to it.
         let worker = WorkerConfig {
             namespace: options.namespace.clone(),
+            model_name: options.model_path.clone().unwrap_or_default(),
             ..WorkerConfig::default()
         };
         let built = engine(EngineTarget::new(

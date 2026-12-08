@@ -12,7 +12,9 @@ use dynamo_backend_common::plugins::{EnginePluginRegistry, EnginePluginRegistryE
 /// Register the engine types Dynamo ships. A later catalog that reuses one of these names fails
 /// registration rather than replacing it.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    dynamo_lpx::plugin::register(registry)?;
     dynamo_sglang::plugin::register(registry)?;
+    dynamo_vllm::plugin::register(registry)?;
     Ok(())
 }
 
@@ -33,6 +35,6 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["sglang"]);
+        assert_eq!(types, ["lpx", "sglang", "vllm"]);
     }
 }
