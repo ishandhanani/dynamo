@@ -4,7 +4,7 @@
 //! What only a host names: resolving an engine type, and running its factory in a host.
 //! Plugin crates do not import this module.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use futures::FutureExt;
 
@@ -14,20 +14,6 @@ use super::{
 };
 use crate::direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec};
 use crate::worker::WorkerConfig;
-
-static INSTALLED: OnceLock<EnginePluginRegistry> = OnceLock::new();
-
-/// Install the engine plugins a process links, once, at its startup: the Python extension
-/// installs the shipped engines and the image's catalog when it is imported, as it does its
-/// router plugins. Returns `false`, and changes nothing, if a registry is already installed.
-pub fn install_engine_plugin_registry(registry: EnginePluginRegistry) -> bool {
-    INSTALLED.set(registry).is_ok()
-}
-
-/// The installed engine plugins, if a registry was installed.
-pub fn engine_plugin_registry() -> Option<&'static EnginePluginRegistry> {
-    INSTALLED.get()
-}
 
 mod sealed {
     /// Only the registry implements the host extension, so plugin crates cannot.

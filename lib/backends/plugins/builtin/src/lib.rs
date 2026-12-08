@@ -7,7 +7,24 @@
 //! (`dynamo-engine-catalog`, or the crate a custom image replaces it with). Each engine lives in
 //! its own crate under `lib/backends/` and owns its `register`; this crate only lists them.
 
+use std::sync::OnceLock;
+
 use dynamo_backend_common::plugins::{EnginePluginRegistry, EnginePluginRegistryError};
+
+static INSTALLED: OnceLock<EnginePluginRegistry> = OnceLock::new();
+
+/// Install the engine plugins a process links, once, at its startup: the Python extension
+/// installs the shipped engines and the image's catalog when it is imported, as it does its
+/// router plugins. Returns `false`, and changes nothing, if a registry is already installed.
+pub fn install_engine_plugin_registry(registry: EnginePluginRegistry) -> bool {
+    INSTALLED.set(registry).is_ok()
+}
+
+/// The installed engine plugins, or the shipped ones ([`default_registry`]) when none were
+/// installed.
+pub fn engine_plugin_registry() -> EnginePluginRegistry {
+    INSTALLED.get().cloned().unwrap_or_else(default_registry)
+}
 
 /// Register the engine types Dynamo ships. A later catalog that reuses one of these names fails
 /// registration rather than replacing it.
@@ -26,6 +43,15 @@ pub fn default_registry() -> EnginePluginRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_none_installed_the_registry_is_the_shipped_one() {
+        let types: Vec<_> = engine_plugin_registry()
+            .engine_types()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(types, ["sglang"]);
+    }
 
     #[test]
     fn the_shipped_engine_types_register() {

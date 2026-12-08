@@ -908,8 +908,7 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let engine = plugins::host::engine_plugin_registry()
-        .ok_or_else(|| anyhow::anyhow!("no engine plugin registry is installed"))?
+    let engine = dynamo_engine_plugins::engine_plugin_registry()
         .resolve(
             plugins::EngineHost::Direct,
             &direct.backend,

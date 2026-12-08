@@ -10,7 +10,7 @@ An engine plugin connects Dynamo to an inference engine that runs in its own pro
 | Path | Crate | Contents |
 |------|-------|----------|
 | `../common/src/plugins.rs` | `dynamo-backend-common` | The plugin API: `EnginePluginRegistry`, `EngineProvider`, `EngineFactory`, `EngineTarget`, `EngineHost`, `EngineParameters`. `plugins::host` holds what only a host names. |
-| `builtin/` | `dynamo-engine-plugins` | `register` and `default_registry`: lists the engine types Dynamo ships. Each engine owns its `register` in its own crate (`dynamo_sglang::plugin`). |
+| `builtin/` | `dynamo-engine-plugins` | `register` and `default_registry`: lists the engine types Dynamo ships. Also holds the process-wide registry: `install_engine_plugin_registry`, and `engine_plugin_registry`, which falls back to `default_registry`, as `dynamo-router-host` does for router plugins. Each engine owns its `register` in its own crate (`dynamo_sglang::plugin`). |
 | `catalog/` | `dynamo-engine-catalog` | The catalog slot. Its `register` is empty; a custom image replaces this crate to add engine types. |
 
 One crate per engine, with an optional sidecar binary per engine:
@@ -36,7 +36,7 @@ serve_direct_engines (the default)          Worker: event-plane KV events and me
 
 `lib/backends/sglang/src/plugin.rs` is the reference: SGLang supports both hosts.
 
-The frontend installs the shipped engine types and the image's catalog when the Python extension is imported (`plugins::host::install_engine_plugin_registry`), beside its router plugins, and resolves `--direct-backend` from that registry. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
+The frontend installs the shipped engine types and the image's catalog when the Python extension is imported (`dynamo_engine_plugins::install_engine_plugin_registry`; `engine_plugin_registry()` falls back to the shipped engines when none is installed), beside its router plugins, and resolves `--direct-backend` from that registry. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
 
 ## Rules
 
