@@ -13,6 +13,11 @@ repository.workspace = true
 keywords.workspace = true
 readme = "README.md"
 
+[features]
+default = []
+# Test-only in-memory cluster for dependent crates' tests; never enable in release.
+testing = []
+
 [dependencies]
 dashmap = { workspace = true }
 fastrand = "2"

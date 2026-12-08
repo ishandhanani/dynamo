@@ -2,26 +2,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use dashmap::DashMap;
+#[cfg(any(test, feature = "testing"))]
+use std::collections::{HashMap, VecDeque};
+
+#[cfg(any(test, feature = "testing"))]
+use dashmap::{DashMap, mapref::entry::Entry};
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+#[cfg(any(test, feature = "testing"))]
 use super::hlc::generate_incarnation_id;
 
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 4_096;
+#[cfg(any(test, feature = "testing"))]
+const MAX_RECORDED_OPS: usize = 4_096;
 
 pub type SnapshotProvider = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
 
+/// Capabilities advertised by a [`ReplicaBus`] backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusCapabilities {
+    /// Backend supports peer/store snapshot catch-up via [`ReplicaPublisher::request_snapshot`].
+    pub supports_snapshots: bool,
+    /// Backend consumes keyed `Upsert` / `Delete` metadata (e.g. Redis Hash).
+    /// When `false`, callers may avoid allocating key buffers and emit [`ReplicaOp::Event`].
+    pub supports_keys: bool,
+}
+
 /// Outbound operation published through a [`ReplicaBus`].
-///
-/// Pub/sub transports (ZMQ, NATS) broadcast `payload` bytes directly, while
-/// key-value store backends (such as Redis Hash / Valkey) can also persist or
-/// remove entries natively using `key` and `ttl_ms`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplicaOp {
     Upsert {
@@ -104,6 +118,12 @@ pub enum ReplicaBusError {
     #[error("invalid replica sync topic: {0}")]
     InvalidTopic(String),
 
+    #[error("unsupported replica sync channel configuration: {0}")]
+    Unsupported(String),
+
+    #[error("no active Tokio runtime available to spawn inbound state-sync task")]
+    NoRuntime,
+
     #[error("replica sync bus is closed")]
     Closed,
 }
@@ -115,6 +135,9 @@ pub enum ReplicaPublishError {
 
     #[error("replica sync channel is closed")]
     Closed,
+
+    #[error("operation is not supported by this replica bus backend")]
+    Unsupported,
 }
 
 #[derive(Debug, Error)]
@@ -166,11 +189,16 @@ impl ChannelSpec {
 /// Transport-independent SPI implemented by native Dynamo transports (EventPlane,
 /// standalone ZMQ mesh), BYO stores (such as Redis), and in-memory test clusters.
 ///
-/// [`Self::open_channel`] is intentionally synchronous so router plugins and
-/// stages can attach during synchronous construction after the host has bound
-/// its transport once at startup.
+/// Implementations must return a fresh incarnation [`Self::replica_id`] across
+/// process or container restarts so HLC versions never collide.
+/// [`Self::open_channel`] is synchronous so router stages and plugins can attach
+/// during synchronous construction after the host binds its transport once.
 pub trait ReplicaBus: Send + Sync {
     fn replica_id(&self) -> u64;
+
+    fn capabilities(&self) -> BusCapabilities {
+        BusCapabilities::default()
+    }
 
     fn open_channel(&self, spec: ChannelSpec) -> Result<ReplicaChannel, ReplicaBusError>;
 }
@@ -206,6 +234,7 @@ impl Drop for RegistrationGuard {
 pub struct ReplicaPublisher {
     replica_id: u64,
     topic: Cow<'static, str>,
+    capabilities: BusCapabilities,
     publish: PublishFn,
     request_snapshot: SnapshotRequestFn,
     guard: Arc<RegistrationGuard>,
@@ -218,6 +247,10 @@ impl ReplicaPublisher {
 
     pub fn topic(&self) -> &str {
         &self.topic
+    }
+
+    pub fn capabilities(&self) -> BusCapabilities {
+        self.capabilities
     }
 
     pub fn try_publish_op(&self, op: ReplicaOp) -> Result<(), ReplicaPublishError> {
@@ -239,7 +272,7 @@ impl ReplicaPublisher {
     }
 
     /// Explicitly tear down this channel registration immediately, even if other
-    /// clones of `ReplicaPublisher` still exist (e.g. inside a `OnceLock` sink).
+    /// clones of `ReplicaPublisher` still exist.
     pub fn close(&self) {
         self.guard.run_once();
     }
@@ -273,6 +306,7 @@ impl ReplicaChannel {
     pub fn new(
         replica_id: u64,
         topic: Cow<'static, str>,
+        capabilities: BusCapabilities,
         publish: PublishFn,
         request_snapshot: SnapshotRequestFn,
         inbound_rx: mpsc::Receiver<InboundItem>,
@@ -283,6 +317,7 @@ impl ReplicaChannel {
             publisher: ReplicaPublisher {
                 replica_id,
                 topic,
+                capabilities,
                 publish,
                 request_snapshot,
                 guard: Arc::clone(&guard),
@@ -297,6 +332,10 @@ impl ReplicaChannel {
 
     pub fn topic(&self) -> &str {
         self.publisher.topic()
+    }
+
+    pub fn capabilities(&self) -> BusCapabilities {
+        self.publisher.capabilities()
     }
 
     pub fn try_publish_op(&self, op: ReplicaOp) -> Result<(), ReplicaPublishError> {
@@ -324,12 +363,14 @@ impl ReplicaChannel {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryMode {
     Immediate,
     Manual,
 }
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Debug)]
 pub struct InFlightMessage {
     pub topic: String,
@@ -337,24 +378,28 @@ pub struct InFlightMessage {
     pub envelope: ReplicaEnvelope,
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct RegisteredEndpoint {
     inbound_tx: mpsc::Sender<InboundItem>,
     filter_self: bool,
     snapshot_provider: Option<SnapshotProvider>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct ClusterState {
     mode: DeliveryMode,
     endpoints: DashMap<(String, u64), RegisteredEndpoint>,
     in_flight: Mutex<Vec<InFlightMessage>>,
-    recorded_ops: Mutex<Vec<(String, u64, ReplicaOp)>>,
+    recorded_ops: Mutex<VecDeque<(String, u64, ReplicaOp)>>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone)]
 pub struct InMemoryReplicaCluster {
     state: Arc<ClusterState>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl InMemoryReplicaCluster {
     pub fn new() -> Self {
         Self::with_mode(DeliveryMode::Immediate)
@@ -370,7 +415,7 @@ impl InMemoryReplicaCluster {
                 mode,
                 endpoints: DashMap::new(),
                 in_flight: Mutex::new(Vec::new()),
-                recorded_ops: Mutex::new(Vec::new()),
+                recorded_ops: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -391,7 +436,7 @@ impl InMemoryReplicaCluster {
     }
 
     pub fn recorded_ops(&self) -> Vec<(String, u64, ReplicaOp)> {
-        self.state.recorded_ops.lock().clone()
+        self.state.recorded_ops.lock().iter().cloned().collect()
     }
 
     pub fn deliver_index(&self, index: usize) -> bool {
@@ -450,14 +495,17 @@ impl InMemoryReplicaCluster {
     }
 
     pub fn enqueue_snapshot(&self, topic: &str, src_replica_id: u64, dst_replica_id: u64) -> bool {
-        let payload = self
+        // Clone the provider and drop the DashMap shard guard before invoking it
+        // so a provider that touches the cluster cannot deadlock.
+        let provider = self
             .state
             .endpoints
             .get(&(topic.to_string(), src_replica_id))
-            .and_then(|ep| ep.snapshot_provider.as_ref().map(|provider| provider()));
-        let Some(payload) = payload else {
+            .and_then(|ep| ep.snapshot_provider.clone());
+        let Some(provider) = provider else {
             return false;
         };
+        let payload = provider();
         let envelope = ReplicaEnvelope {
             source_id: src_replica_id,
             kind: EnvelopeKind::Snapshot,
@@ -490,12 +538,14 @@ impl InMemoryReplicaCluster {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Default for InMemoryReplicaCluster {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn deliver_to_target(
     cluster: &ClusterState,
     topic: &str,
@@ -517,37 +567,57 @@ fn deliver_to_target(
         .is_ok()
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub struct InMemoryReplicaBus {
     replica_id: u64,
     cluster: Arc<ClusterState>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl ReplicaBus for InMemoryReplicaBus {
     fn replica_id(&self) -> u64 {
         self.replica_id
     }
 
+    fn capabilities(&self) -> BusCapabilities {
+        BusCapabilities {
+            supports_snapshots: true,
+            supports_keys: true,
+        }
+    }
+
     fn open_channel(&self, spec: ChannelSpec) -> Result<ReplicaChannel, ReplicaBusError> {
         let key = (spec.topic.to_string(), self.replica_id);
-        if self.cluster.endpoints.contains_key(&key) {
-            return Err(ReplicaBusError::DuplicateTopic(spec.topic.into_owned()));
-        }
         let (inbound_tx, inbound_rx) = mpsc::channel(spec.inbound_capacity);
-        let endpoint = RegisteredEndpoint {
-            inbound_tx,
-            filter_self: spec.filter_self,
-            snapshot_provider: spec.snapshot_provider,
-        };
-        self.cluster.endpoints.insert(key.clone(), endpoint);
+        match self.cluster.endpoints.entry(key.clone()) {
+            Entry::Occupied(_) => {
+                return Err(ReplicaBusError::DuplicateTopic(spec.topic.into_owned()));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(RegisteredEndpoint {
+                    inbound_tx,
+                    filter_self: spec.filter_self,
+                    snapshot_provider: spec.snapshot_provider,
+                });
+            }
+        }
 
+        let closed = Arc::new(AtomicBool::new(false));
         let topic_for_pub = spec.topic.to_string();
         let pub_cluster = Arc::clone(&self.cluster);
+        let pub_closed = Arc::clone(&closed);
         let source_id = self.replica_id;
         let publish: PublishFn = Arc::new(move |op| {
-            pub_cluster
-                .recorded_ops
-                .lock()
-                .push((topic_for_pub.clone(), source_id, op.clone()));
+            if pub_closed.load(Ordering::Acquire) {
+                return Err(ReplicaPublishError::Closed);
+            }
+            {
+                let mut ops = pub_cluster.recorded_ops.lock();
+                if ops.len() >= MAX_RECORDED_OPS {
+                    ops.pop_front();
+                }
+                ops.push_back((topic_for_pub.clone(), source_id, op.clone()));
+            }
             let payload = op.into_payload();
             let targets: HashMap<u64, bool> = pub_cluster
                 .endpoints
@@ -584,19 +654,25 @@ impl ReplicaBus for InMemoryReplicaBus {
 
         let topic_for_snap = spec.topic.to_string();
         let snap_cluster = Arc::clone(&self.cluster);
+        let snap_closed = Arc::clone(&closed);
         let requester_id = self.replica_id;
         let request_snapshot: SnapshotRequestFn = Arc::new(move || {
-            let peer_snapshot = snap_cluster.endpoints.iter().find_map(|entry| {
+            if snap_closed.load(Ordering::Acquire) {
+                return Err(ReplicaPublishError::Closed);
+            }
+            // Clone the provider before dropping the DashMap guard to prevent deadlocks.
+            let peer_provider = snap_cluster.endpoints.iter().find_map(|entry| {
                 let (entry_topic, peer_id) = entry.key();
                 if entry_topic != &topic_for_snap || *peer_id == requester_id {
                     return None;
                 }
-                let provider = entry.snapshot_provider.as_ref()?;
-                Some((*peer_id, provider()))
+                let provider = entry.snapshot_provider.clone()?;
+                Some((*peer_id, provider))
             });
-            let Some((peer_id, payload)) = peer_snapshot else {
+            let Some((peer_id, provider)) = peer_provider else {
                 return Ok(());
             };
+            let payload = provider();
             let envelope = ReplicaEnvelope {
                 source_id: peer_id,
                 kind: EnvelopeKind::Snapshot,
@@ -619,13 +695,16 @@ impl ReplicaBus for InMemoryReplicaBus {
 
         let drop_cluster = Arc::clone(&self.cluster);
         let drop_key = key;
+        let drop_closed = closed;
         Ok(ReplicaChannel::new(
             self.replica_id,
             spec.topic,
+            self.capabilities(),
             publish,
             request_snapshot,
             inbound_rx,
             move || {
+                drop_closed.store(true, Ordering::Release);
                 drop_cluster.endpoints.remove(&drop_key);
             },
         ))

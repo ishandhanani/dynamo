@@ -220,11 +220,6 @@ impl AffinityCoordinator {
     }
 
     #[cfg(test)]
-    pub(super) fn next_version_for_test(&self) -> dynamo_session_affinity::host::AffinityVersion {
-        self.inner.table.next_version()
-    }
-
-    #[cfg(test)]
     pub(super) fn table_for_test(&self) -> dynamo_session_affinity::host::WeakSessionAffinity {
         self.inner.table.downgrade()
     }

@@ -229,8 +229,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let baseline = coord_b.next_version_for_test().sequence;
-        let sequence = baseline.saturating_add(10);
+        let baseline = table_b.peek_sequence();
+        let sequence = baseline.saturating_add(10_000);
         let session = SessionAffinityId::new("unknown-worker");
         table_a.observe_replica_sequence(sequence);
         let hold = coord_a.acquire(&session, None).await.unwrap();
@@ -240,12 +240,13 @@ mod tests {
         };
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while coord_b.next_version_for_test().sequence <= sequence {
+            while table_b.peek_sequence() <= sequence {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("rejected worker update should still advance replica clock");
+        assert!(table_b.peek_sequence() > sequence);
         assert_eq!(coord_b.query_target(&session, None).unwrap(), None);
     }
 
