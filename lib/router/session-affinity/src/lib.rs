@@ -512,28 +512,30 @@ impl SessionAffinity {
         });
 
         let weak_for_recv = self.downgrade();
-        let on_event = Arc::new(move |event: StateSyncEvent<SessionAffinityUpdate>| {
-            let Some(table) = weak_for_recv.upgrade() else {
-                return;
-            };
-            match event {
-                StateSyncEvent::Delta { item, .. } => {
-                    apply_bus_update(&table, &accept_worker, item);
-                }
-                StateSyncEvent::Snapshot { items, .. } => {
-                    for item in items {
+        let on_event = Arc::new(
+            move |_ctx: &_, event: StateSyncEvent<SessionAffinityUpdate>| {
+                let Some(table) = weak_for_recv.upgrade() else {
+                    return;
+                };
+                match event {
+                    StateSyncEvent::Delta { item, .. } => {
                         apply_bus_update(&table, &accept_worker, item);
                     }
+                    StateSyncEvent::Snapshot { items, .. } => {
+                        for item in items {
+                            apply_bus_update(&table, &accept_worker, item);
+                        }
+                    }
+                    StateSyncEvent::SequenceGap { source_id, missing } => {
+                        tracing::warn!(
+                            publisher_id = source_id,
+                            missing,
+                            "session affinity replica source skipped envelopes"
+                        );
+                    }
                 }
-                StateSyncEvent::SequenceGap { source_id, missing } => {
-                    tracing::warn!(
-                        publisher_id = source_id,
-                        missing,
-                        "session affinity replica source skipped envelopes"
-                    );
-                }
-            }
-        });
+            },
+        );
 
         let handle = StateSyncHandle::open(bus, topic, Some(snapshot_provider), on_event)?;
         let sink = Arc::new(HandleAffinitySink {
@@ -861,6 +863,10 @@ impl SessionAffinity {
 
     pub fn next_version(&self) -> AffinityVersion {
         self.inner.next_version()
+    }
+
+    pub fn peek_sequence(&self) -> u64 {
+        self.inner.next_sequence.load(Ordering::Relaxed)
     }
 
     /// Active leases on `session_id`; an unfinished initialization has none.
@@ -1663,7 +1669,9 @@ mod tests {
         .expect("B should learn s -> worker 2");
 
         // Unknown worker is rejected by B while still advancing B's replica sequence.
-        let before_seq = table_b.next_version().sequence;
+        let before_seq = table_b.peek_sequence();
+        let bumped_seq = before_seq.saturating_add(10_000);
+        table_a.observe_replica_sequence(bumped_seq);
         let init_unknown = match table_a.try_acquire("unknown-s", None).unwrap() {
             AcquireStep::Held(Hold::Initialize(init)) => init,
             _ => panic!("expected initialize"),
@@ -1671,15 +1679,14 @@ mod tests {
         let lease_unknown = init_unknown
             .commit(AffinityTarget::new(9, Some(0)))
             .unwrap();
-        let published_seq = table_a.next_version().sequence;
         tokio::time::timeout(Duration::from_secs(2), async {
-            while table_b.next_version().sequence < published_seq {
+            while table_b.peek_sequence() <= bumped_seq {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("B clock should advance past rejected worker update");
-        assert!(table_b.next_version().sequence > before_seq);
+        assert!(table_b.peek_sequence() > bumped_seq);
         assert_eq!(table_b.query_target("unknown-s", None).unwrap(), None);
 
         // Late-joining replica C recovers live bindings via snapshot.
