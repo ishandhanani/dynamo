@@ -910,7 +910,11 @@ async fn serve_direct_engines(
     };
     let engine = plugins::host::installed_engine_plugins()
         .ok_or_else(|| anyhow::anyhow!("no engine plugin registry is installed"))?
-        .resolve(&direct.backend, &EngineParameters::empty())
+        .resolve(
+            plugins::EngineHost::Direct,
+            &direct.backend,
+            &EngineParameters::empty(),
+        )
         .map_err(|error| anyhow::anyhow!("--direct-backend: {error}"))?;
     let factory = plugins::host::direct_engine_factory(engine, options);
     let specs = direct_engine_specs(&direct.urls)?;

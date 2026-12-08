@@ -22,12 +22,12 @@
 //! the SGLang sidecar does.
 
 use clap::Parser;
-use dynamo_backend_common::CommonArgs;
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 use dynamo_backend_common::plugins::{
     EngineHost, EngineParameters, EnginePluginRegistry, EnginePluginRegistryError, EngineTarget,
 };
+use dynamo_backend_common::{CommonArgs, WorkerConfig};
 
 use crate::SidecarStartupError;
 
@@ -62,12 +62,33 @@ pub fn run_plugins(registry: EnginePluginRegistry) -> anyhow::Result<()> {
 fn run_plugins_from(registry: EnginePluginRegistry, argv: Vec<String>) -> anyhow::Result<()> {
     let args = PluginSidecarArgs::try_parse_from(argv).map_err(SidecarStartupError::from)?;
     let engine_type = engine_type(&registry, args.engine.as_deref())?;
+    run_target(
+        &registry,
+        &engine_type,
+        &EngineParameters::empty(),
+        args.engine_url,
+        args.common.worker_config(),
+    )
+}
+
+/// Host the engine type `engine_type` in a worker until shutdown, for a sidecar that parses its
+/// own command line: `parameters` are its typed flags as the engine type's parameters
+/// ([`EngineParameters::from_serialize`]), `url` is the engine's address, and `worker` is the
+/// base worker configuration. The engine is built as an [`EngineHost::Sidecar`] target; an
+/// unknown engine type, one that does not support the sidecar host, and rejected parameters fail
+/// before the runtime starts.
+pub fn run_target(
+    registry: &EnginePluginRegistry,
+    engine_type: &str,
+    parameters: &EngineParameters,
+    url: String,
+    worker: WorkerConfig,
+) -> anyhow::Result<()> {
     let factory = registry
-        .resolve(&engine_type, &EngineParameters::empty())
+        .resolve(EngineHost::Sidecar, engine_type, parameters)
         .map_err(startup_error)?;
-    let worker = args.common.worker_config();
     let runtime = worker.runtime.clone();
-    let target = EngineTarget::new(args.engine_url, EngineHost::Sidecar, worker);
+    let target = EngineTarget::new(url, EngineHost::Sidecar, worker);
     crate::run_engine((runtime, factory(target)))
 }
 
@@ -117,7 +138,9 @@ mod tests {
     fn startup_error(names: &'static [&'static str], argv: &[&str]) -> String {
         let mut registry = EnginePluginRegistry::default();
         for name in names {
-            registry.register(*name, provider()).unwrap();
+            registry
+                .register(*name, &[EngineHost::Sidecar], provider())
+                .unwrap();
         }
         let argv = std::iter::once("sidecar")
             .chain(argv.iter().copied())
@@ -150,9 +173,24 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_only_engine_type_fails_before_the_runtime_starts() {
+        let mut registry = EnginePluginRegistry::default();
+        registry
+            .register("direct-only", &[EngineHost::Direct], provider())
+            .unwrap();
+        let argv = ["sidecar", "--engine-url", "http://127.0.0.1:1"]
+            .map(str::to_owned)
+            .to_vec();
+        let error = run_plugins_from(registry, argv).unwrap_err().to_string();
+        assert!(error.contains("not supported in sidecar mode"), "{error}");
+    }
+
+    #[test]
     fn engine_type_defaults_to_the_only_one_linked() {
         let mut registry = EnginePluginRegistry::default();
-        registry.register("a", provider()).unwrap();
+        registry
+            .register("a", &[EngineHost::Sidecar], provider())
+            .unwrap();
         assert_eq!(engine_type(&registry, None).unwrap(), "a");
         assert_eq!(engine_type(&registry, Some("b")).unwrap(), "b");
     }

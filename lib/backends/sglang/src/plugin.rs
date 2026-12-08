@@ -19,6 +19,7 @@ pub const ENGINE_TYPE: &str = "sglang";
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     registry.register(
         ENGINE_TYPE,
+        &[EngineHost::Direct, EngineHost::Sidecar],
         Arc::new(|parameters: &EngineParameters| {
             parameters.expect_none()?;
             Ok(engine_factory())

@@ -27,7 +27,7 @@ sidecar/      optional: main() = register into a registry, then dynamo_sidecar_c
 
 `plugin/src/lib.rs` is the whole integration:
 
-1. `register` names the engine type (`toy`). It takes no parameters (`expect_none`).
+1. `register` names the engine type (`toy`) and the hosts it supports: direct and sidecar. It takes no parameters (`expect_none`).
 2. The factory connects to the engine at `target.url`, asks what it serves (`Info`), and returns the adapter with `target.worker.model_name` set to the reported model. It bounds its own startup, since a host retries it and never cancels it.
 3. `ToyAdapter` implements `LLMEngine`. `start` reports the model, block size and context length; `generate` calls `Generate` and streams tokens, ending with a finish reason and checking for cancellation between chunks; `cleanup` releases the client.
 

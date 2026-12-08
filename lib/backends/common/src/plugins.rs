@@ -55,6 +55,9 @@ pub use crate::worker::{EngineKind, WorkerConfig};
 /// How the engine a plugin builds is hosted. A plugin usually builds the same engine for both;
 /// the host tells it which so it can adjust what depends on the process it runs in, such as the
 /// address a peer reaches the engine's host at.
+///
+/// A plugin registers the hosts it supports, and a host resolves only an engine type that lists
+/// it: `--direct-backend` refuses an engine type whose direct mode is not built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EngineHost {
@@ -62,6 +65,15 @@ pub enum EngineHost {
     Direct,
     /// A worker process beside the engine hosts it and serves the request plane.
     Sidecar,
+}
+
+impl std::fmt::Display for EngineHost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            EngineHost::Direct => "direct",
+            EngineHost::Sidecar => "sidecar",
+        })
+    }
 }
 
 /// One engine a host asks a plugin to build.
@@ -126,6 +138,17 @@ impl EngineParameters {
         Ok(Self(value))
     }
 
+    /// Parameters from a plugin-owned type, for a host that parses an engine's settings itself:
+    /// a sidecar maps its typed command line into the type the provider deserializes.
+    pub fn from_serialize<T: serde::Serialize>(value: &T) -> Result<Self, EngineProviderError> {
+        let value = serde_json::to_value(value)
+            .map_err(|error| EngineProviderError::new(format!("parameters: {error}")))?;
+        if !value.is_object() {
+            return Err(EngineProviderError::new("parameters must be a JSON object"));
+        }
+        Ok(Self(value))
+    }
+
     /// Deserialize into a plugin-owned type. Give it `#[serde(deny_unknown_fields)]` so a
     /// mistyped key fails at startup.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, EngineProviderError> {
@@ -168,8 +191,18 @@ pub enum EnginePluginRegistryError {
     EmptyName,
     #[error("engine type {name:?} is already registered")]
     Duplicate { name: String },
+    #[error("engine type {name:?} must support at least one host")]
+    NoHosts { name: String },
     #[error("unknown engine type {name:?}; available: {available}")]
     UnknownType { name: String, available: String },
+    #[error(
+        "engine type {engine_type:?} is not supported in {host} mode; it supports: {supported}"
+    )]
+    UnsupportedHost {
+        engine_type: String,
+        host: EngineHost,
+        supported: String,
+    },
     #[error("invalid parameters for engine type {engine_type:?}: {source}")]
     Provider {
         engine_type: String,
@@ -181,34 +214,53 @@ pub enum EnginePluginRegistryError {
 /// A startup-only registry of the engine plugins linked into an image.
 #[derive(Clone, Default)]
 pub struct EnginePluginRegistry {
-    providers: BTreeMap<String, EngineProvider>,
+    engines: BTreeMap<String, Registered>,
+}
+
+/// One registered engine type: the hosts it supports and its provider.
+#[derive(Clone)]
+struct Registered {
+    hosts: Vec<EngineHost>,
+    provider: EngineProvider,
 }
 
 impl EnginePluginRegistry {
-    /// Register an engine type. A name that is already registered fails rather than replacing it.
+    /// Register an engine type and the hosts it supports. List [`EngineHost::Direct`] only once
+    /// the engine's direct mode is built and tested. A name that is already registered fails
+    /// rather than replacing it.
     pub fn register(
         &mut self,
         name: impl Into<String>,
+        hosts: &[EngineHost],
         provider: EngineProvider,
     ) -> Result<(), EnginePluginRegistryError> {
         let name = name.into();
         if name.is_empty() {
             return Err(EnginePluginRegistryError::EmptyName);
         }
-        if self.providers.contains_key(&name) {
+        if hosts.is_empty() {
+            return Err(EnginePluginRegistryError::NoHosts { name });
+        }
+        if self.engines.contains_key(&name) {
             return Err(EnginePluginRegistryError::Duplicate { name });
         }
-        self.providers.insert(name, provider);
+        let hosts = hosts.to_vec();
+        self.engines.insert(name, Registered { hosts, provider });
         Ok(())
     }
 
     /// The registered engine types, in name order.
     pub fn engine_types(&self) -> impl Iterator<Item = &str> {
-        self.providers.keys().map(String::as_str)
+        self.engines.keys().map(String::as_str)
+    }
+
+    /// The hosts the engine type `name` supports, if it is registered.
+    pub fn hosts(&self, name: &str) -> Option<&[EngineHost]> {
+        self.engines.get(name).map(|engine| engine.hosts.as_slice())
     }
 
     fn provider(&self, name: &str) -> Option<&EngineProvider> {
-        self.providers.get(name)
+        self.engines.get(name).map(|engine| &engine.provider)
     }
 }
 
@@ -218,6 +270,8 @@ mod tests {
 
     use super::host::EnginePluginRegistryHostExt;
     use super::*;
+
+    const BOTH: &[EngineHost] = &[EngineHost::Direct, EngineHost::Sidecar];
 
     fn provider() -> EngineProvider {
         Arc::new(|parameters: &EngineParameters| {
@@ -233,12 +287,12 @@ mod tests {
     fn registration_rejects_an_empty_or_repeated_name() {
         let mut registry = EnginePluginRegistry::default();
         assert!(matches!(
-            registry.register("", provider()),
+            registry.register("", BOTH, provider()),
             Err(EnginePluginRegistryError::EmptyName)
         ));
-        registry.register("echo", provider()).unwrap();
+        registry.register("echo", BOTH, provider()).unwrap();
         assert!(matches!(
-            registry.register("echo", provider()),
+            registry.register("echo", BOTH, provider()),
             Err(EnginePluginRegistryError::Duplicate { name }) if name == "echo"
         ));
     }
@@ -246,9 +300,10 @@ mod tests {
     #[test]
     fn an_unknown_engine_type_lists_the_registered_ones() {
         let mut registry = EnginePluginRegistry::default();
-        registry.register("b", provider()).unwrap();
-        registry.register("a", provider()).unwrap();
-        let Err(error) = registry.resolve("c", &EngineParameters::empty()) else {
+        registry.register("b", BOTH, provider()).unwrap();
+        registry.register("a", BOTH, provider()).unwrap();
+        let Err(error) = registry.resolve(EngineHost::Direct, "c", &EngineParameters::empty())
+        else {
             panic!("an unregistered engine type must not resolve");
         };
         assert_eq!(
@@ -260,16 +315,59 @@ mod tests {
     #[test]
     fn a_provider_rejects_parameters_at_resolution() {
         let mut registry = EnginePluginRegistry::default();
-        registry.register("echo", provider()).unwrap();
-        assert!(registry.resolve("echo", &EngineParameters::empty()).is_ok());
+        registry.register("echo", BOTH, provider()).unwrap();
+        assert!(
+            registry
+                .resolve(EngineHost::Direct, "echo", &EngineParameters::empty())
+                .is_ok()
+        );
         let parameters = EngineParameters::from_json(r#"{"x": 1}"#).unwrap();
-        let Err(error) = registry.resolve("echo", &parameters) else {
+        let Err(error) = registry.resolve(EngineHost::Sidecar, "echo", &parameters) else {
             panic!("an engine type that takes no parameters must reject one");
         };
         assert!(matches!(
             error,
             EnginePluginRegistryError::Provider { ref engine_type, .. } if engine_type == "echo"
         ));
+    }
+
+    #[test]
+    fn a_host_resolves_only_an_engine_type_that_supports_it() {
+        let mut registry = EnginePluginRegistry::default();
+        registry
+            .register("sidecar-only", &[EngineHost::Sidecar], provider())
+            .unwrap();
+        assert!(matches!(
+            registry.register("nowhere", &[], provider()),
+            Err(EnginePluginRegistryError::NoHosts { .. })
+        ));
+        let parameters = EngineParameters::empty();
+        assert!(
+            registry
+                .resolve(EngineHost::Sidecar, "sidecar-only", &parameters)
+                .is_ok()
+        );
+        let Err(error) = registry.resolve(EngineHost::Direct, "sidecar-only", &parameters) else {
+            panic!("direct mode must refuse a sidecar-only engine type");
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"engine type "sidecar-only" is not supported in direct mode; it supports: sidecar"#
+        );
+    }
+
+    #[test]
+    fn parameters_round_trip_through_a_plugin_type() {
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+        struct Settings {
+            limit: u32,
+        }
+        let parameters = EngineParameters::from_serialize(&Settings { limit: 3 }).unwrap();
+        assert_eq!(
+            parameters.deserialize::<Settings>().unwrap(),
+            Settings { limit: 3 }
+        );
+        assert!(EngineParameters::from_serialize(&3).is_err());
     }
 
     #[test]

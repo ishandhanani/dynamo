@@ -244,6 +244,7 @@ impl Frontend {
         registry
             .register(
                 "fake",
+                &[EngineHost::Direct],
                 Arc::new(move |parameters: &EngineParameters| {
                     parameters.expect_none()?;
                     let states = factory_states.clone();
@@ -264,7 +265,7 @@ impl Frontend {
             .unwrap();
         let factory = host::direct_engine_factory(
             registry
-                .resolve("fake", &EngineParameters::empty())
+                .resolve(EngineHost::Direct, "fake", &EngineParameters::empty())
                 .unwrap(),
             DirectEngineOptions {
                 namespace: namespace.to_string(),

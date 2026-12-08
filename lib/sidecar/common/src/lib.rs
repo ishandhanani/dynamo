@@ -13,6 +13,6 @@ mod run;
 
 pub use args::{GrpcTransportArgs, SidecarArgs};
 pub use error::SidecarStartupError;
-pub use plugin::{PluginSidecarArgs, run_plugins};
+pub use plugin::{PluginSidecarArgs, run_plugins, run_target};
 
 pub use run::{EngineBootstrapResult, run, run_engine, run_task, run_with_drt};

@@ -31,9 +31,11 @@ pub fn installed_engine_plugins() -> Option<&'static EnginePluginRegistry> {
 
 /// Startup resolution of a registered engine type, for hosts.
 pub trait EnginePluginRegistryHostExt {
-    /// The factory the engine type `name` builds with `parameters`.
+    /// The factory the engine type `name` builds with `parameters`, for `host`. An engine type
+    /// that does not list `host` is refused.
     fn resolve(
         &self,
+        host: EngineHost,
         name: &str,
         parameters: &EngineParameters,
     ) -> Result<EngineFactory, EnginePluginRegistryError>;
@@ -42,15 +44,27 @@ pub trait EnginePluginRegistryHostExt {
 impl EnginePluginRegistryHostExt for EnginePluginRegistry {
     fn resolve(
         &self,
+        host: EngineHost,
         name: &str,
         parameters: &EngineParameters,
     ) -> Result<EngineFactory, EnginePluginRegistryError> {
-        let Some(provider) = self.provider(name) else {
+        let (Some(hosts), Some(provider)) = (self.hosts(name), self.provider(name)) else {
             return Err(EnginePluginRegistryError::UnknownType {
                 name: name.to_string(),
                 available: self.engine_types().collect::<Vec<_>>().join(", "),
             });
         };
+        if !hosts.contains(&host) {
+            return Err(EnginePluginRegistryError::UnsupportedHost {
+                engine_type: name.to_string(),
+                host,
+                supported: hosts
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
         provider(parameters).map_err(|source| EnginePluginRegistryError::Provider {
             engine_type: name.to_string(),
             source,

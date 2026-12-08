@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec, serve_direct_engines};
 use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
-use dynamo_backend_common::plugins::{EngineParameters, EnginePluginRegistry};
+use dynamo_backend_common::plugins::{EngineHost, EngineParameters, EnginePluginRegistry};
 use dynamo_example_toy_engine::{ToyEngine, ToyEngineConfig};
 use dynamo_sidecar_testkit::bounded;
 use tokio::net::TcpListener;
@@ -67,7 +67,7 @@ async fn a_direct_frontend_serves_the_plugin() {
     let (url, engine) = toy_engine(&env.model).await;
     let factory = host::direct_engine_factory(
         registry()
-            .resolve("toy", &EngineParameters::empty())
+            .resolve(EngineHost::Direct, "toy", &EngineParameters::empty())
             .unwrap(),
         DirectEngineOptions {
             namespace: env.namespace.clone(),

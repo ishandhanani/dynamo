@@ -47,6 +47,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     registry.register(
         ENGINE_TYPE,
+        &[EngineHost::Direct, EngineHost::Sidecar],
         Arc::new(|parameters: &EngineParameters| {
             parameters.expect_none()?;
             Ok(engine_factory())
@@ -179,10 +180,14 @@ mod tests {
         register(&mut registry).unwrap();
         assert!(
             registry
-                .resolve(ENGINE_TYPE, &EngineParameters::empty())
+                .resolve(EngineHost::Direct, ENGINE_TYPE, &EngineParameters::empty())
                 .is_ok()
         );
         let parameters = EngineParameters::from_json(r#"{"timeout": 3}"#).unwrap();
-        assert!(registry.resolve(ENGINE_TYPE, &parameters).is_err());
+        assert!(
+            registry
+                .resolve(EngineHost::Direct, ENGINE_TYPE, &parameters)
+                .is_err()
+        );
     }
 }

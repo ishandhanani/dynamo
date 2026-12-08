@@ -29,7 +29,7 @@ serve_direct_engines (the default)          Worker: event-plane KV events and me
 
 1. Create a library crate that depends on `dynamo-backend-common` only, and import `dynamo_backend_common::plugins::*`. Do not import `plugins::host`.
 2. Implement one engine trait: `LLMEngine` (token in, token out), `RawEngine` (JSON in, JSON out), or the experimental `ActionEngine` (bidirectional frames, direct mode only). The trait contracts are in [`../common/AGENTS.md`](../common/AGENTS.md); run the conformance kit (`testing` feature) against an `LLMEngine`.
-3. Add `pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError>`. Its provider parses `EngineParameters` (`expect_none()`, or `deserialize` into a struct with `#[serde(deny_unknown_fields)]`) and returns an `EngineFactory`. `lib/backends/sglang/src/plugin.rs` is the reference.
+3. Add `pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError>`, which calls `registry.register(name, hosts, provider)`. `hosts` lists the hosts the engine supports (`EngineHost::Direct`, `EngineHost::Sidecar`); a host refuses an engine type that does not list it. The provider parses `EngineParameters` (`expect_none()`, or `deserialize` into a struct with `#[serde(deny_unknown_fields)]`) and returns an `EngineFactory`. `lib/backends/sglang/src/plugin.rs` is the reference.
 4. The factory builds one engine per `EngineTarget`: parse `target.url`, connect, and return the `EngineKind` with `target.worker` updated from what the engine reports. Branch on `target.host` only for what depends on the process the engine is hosted in, such as an address a peer dials.
 5. Link it for direct mode: add its `register` to `builtin/src/lib.rs` for an engine Dynamo ships, or to a replacement catalog crate for a private image. The frontend then serves `--direct --direct-backend <name> --engine-url <url>`.
 6. Optionally, give it a sidecar binary for the services a worker adds: a crate under `lib/sidecar/<engine>` whose `main` fills a registry with the same `register` and hands it to `dynamo_sidecar_common::run_plugins`, as the standalone EPP's `main` hands its router plugins to `dynamo_ext_proc::run`. `run_plugins` takes `--engine-url` and the common worker flags, and builds the engine as an `EngineHost::Sidecar` target; `--engine` is needed only when the registry holds more than one type.
@@ -50,6 +50,8 @@ The frontend installs the shipped engine types and the image's catalog when the 
 
 ## Rules
 
+- **List `EngineHost::Direct` only once direct mode is built and tested for the engine.** Registering an engine type for a host is the claim that it works there: `--direct-backend` serves every engine type that lists `Direct`.
+- **A sidecar with its own flags builds through the plugin with `run_target`.** It maps its typed flags to the engine type's parameters with `EngineParameters::from_serialize` and passes the engine's URL and its worker configuration.
 - **Names are unique.** A name that is already registered fails (`Duplicate`). The shipped engines register before the catalog, so a catalog cannot replace one.
 - **The factory bounds its own startup.** Hosts call it on every probe and never cancel it. Return a typed `DynamoError` (`error::cannot_connect`, `error::invalid_argument`); a direct host retries every error with backoff.
 - **No `clap` in a plugin crate.** Settings come through `EngineParameters`; an engine's dedicated sidecar crate under `lib/sidecar/<engine>` keeps its own command line.
