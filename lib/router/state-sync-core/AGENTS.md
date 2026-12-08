@@ -6,9 +6,11 @@
 
 - Never depend on `dynamo-runtime` or any other `dynamo-*` workspace crate.
 - Keep `ReplicaBus::open_channel` synchronous so plugin construction (`RequestClassifierContext`) stays synchronous.
+- Every `ReplicaBus` backend must return a fresh incarnation `replica_id()` across process/container restarts (never a static pod-name hash).
 - `StateSyncHandle<T>` owns no replicated data table; consumers keep one local copy of their state.
-- Preserve keyed `ReplicaOp::{Upsert, Delete}` metadata so key-value backends (such as Redis) can persist entries natively while pub/sub backends (ZMQ, NATS) broadcast the encoded payload.
-- Preserve the TLA+-verified invariants in `specs/StateSync.tla` (fresh incarnation writer IDs, idempotent HLC `observe`, bounded TTL propagation, tombstone retention >= entry TTL).
+- `InMemoryReplicaCluster` stays gated behind `#[cfg(any(test, feature = "testing"))]`; enable `testing` only in `[dev-dependencies]` or test-only features.
+- Preserve keyed `ReplicaOp::{Upsert, Delete}` metadata when `capabilities().supports_keys` is true so key-value backends (such as Redis) can persist entries natively while pub/sub backends avoid key allocations.
+- Keep `specs/StateSync.tla` (positive + negative `.cfg` files) aligned with `HlcClock` (max-drift clamp, fresh incarnation IDs, and skew-safe tombstone window `TombstoneTtl > EntryTtl + 2 * MaxSkew` for HLC/tombstone consumers).
 
 ## Test
 
