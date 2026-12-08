@@ -78,18 +78,7 @@ impl AffinityCoordinator {
         self.inner
             .replica
             .get_or_try_init(|| async {
-                let (replica, router_id) =
-                    ReplicaSyncRuntime::start(client, self.inner.table.downgrade()).await?;
-                if !self
-                    .inner
-                    .table
-                    .enable_replication(router_id, replica.sink())
-                {
-                    return Err(anyhow::anyhow!(
-                        "session affinity table already has a replica sink installed"
-                    ));
-                }
-                Ok(replica)
+                ReplicaSyncRuntime::start(client, &self.inner.table).await
             })
             .await?;
         Ok(())
