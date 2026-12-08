@@ -34,9 +34,10 @@ fn topic_namespacing_validates_segments() {
 }
 
 #[test]
-fn hlc_clock_is_monotonic_and_idempotent_on_duplicate_observe() {
+fn hlc_clock_is_monotonic_idempotent_and_clamps_extreme_future_drift() {
     let time = Arc::new(ManualTimeSource::new(1_000));
-    let clock = HlcClock::with_time_source(42, Arc::clone(&time) as Arc<dyn TimeSource>);
+    let clock =
+        HlcClock::with_time_source_and_max_drift(42, Arc::clone(&time) as Arc<dyn TimeSource>, 500);
 
     let v1 = clock.tick();
     let v2 = clock.tick();
@@ -44,18 +45,41 @@ fn hlc_clock_is_monotonic_and_idempotent_on_duplicate_observe() {
     assert_eq!((v1.physical_ms, v1.logical), (1_000, 1));
     assert_eq!((v2.physical_ms, v2.logical), (1_000, 2));
 
+    // Within max_drift (1_000 + 500): accepted and idempotent on duplicates.
     let remote = HlcTimestamp {
-        physical_ms: 1_050,
+        physical_ms: 1_400,
         logical: 7,
     };
-    clock.observe(remote);
+    assert!(clock.observe(remote));
     assert_eq!(clock.current(), remote);
-    clock.observe(remote);
+    assert!(clock.observe(remote));
+    assert_eq!(clock.current(), remote);
+
+    // Beyond max_drift (1_000 + 500): rejected without poisoning local clock.
+    let skewed = HlcTimestamp {
+        physical_ms: 9_999_999,
+        logical: 0,
+    };
+    assert!(!clock.observe(skewed));
     assert_eq!(clock.current(), remote);
 
     time.set_ms(2_000);
     let v3 = clock.tick();
     assert_eq!((v3.physical_ms, v3.logical), (2_000, 0));
+}
+
+#[test]
+fn open_without_tokio_runtime_returns_no_runtime_without_leaking_registration() {
+    let cluster = InMemoryReplicaCluster::new();
+    let bus = cluster.new_replica_with_id(1);
+    let topic = StateSyncTopic::plugin("demo", "no_rt").unwrap();
+
+    let err =
+        StateSyncHandle::<TestRecord>::open(bus.as_ref(), topic.clone(), None, Arc::new(|_, _| {}))
+            .err()
+            .expect("open outside Tokio runtime must return NoRuntime");
+    assert_eq!(err, ReplicaBusError::NoRuntime);
+    assert!(cluster.registered_replicas(topic.as_str()).is_empty());
 }
 
 #[test]
@@ -74,7 +98,7 @@ fn state_sync_handle_preserves_keyed_ops_for_kv_backends_and_recovers_gaps() {
         bus_a.as_ref(),
         topic.clone(),
         Some(Arc::new(move || snap_a.lock().values().cloned().collect())),
-        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
         Arc::clone(&time) as Arc<dyn TimeSource>,
     )
     .unwrap();
@@ -84,8 +108,9 @@ fn state_sync_handle_preserves_keyed_ops_for_kv_backends_and_recovers_gaps() {
         bus_b.as_ref(),
         topic.clone(),
         None,
-        Arc::new(move |event| match event {
+        Arc::new(move |ctx, event| match event {
             StateSyncEvent::Delta { item, .. } => {
+                ctx.observe_version(item.version);
                 let mut map = apply_b.lock();
                 if map
                     .get(&item.key)
@@ -97,6 +122,7 @@ fn state_sync_handle_preserves_keyed_ops_for_kv_backends_and_recovers_gaps() {
             StateSyncEvent::Snapshot { items, .. } => {
                 let mut map = apply_b.lock();
                 for item in items {
+                    ctx.observe_version(item.version);
                     if map
                         .get(&item.key)
                         .is_none_or(|cur| item.version > cur.version)
@@ -123,7 +149,6 @@ fn state_sync_handle_preserves_keyed_ops_for_kv_backends_and_recovers_gaps() {
         .try_upsert("s1", &rec1, Some(Duration::from_secs(60)))
         .unwrap();
 
-    // Verify keyed Upsert metadata reached the bus (so a BYO Redis backend can HSET/HEXPIRE).
     let ops = cluster.recorded_ops();
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].2.key(), Some(b"s1".as_slice()));
@@ -138,8 +163,8 @@ fn state_sync_handle_preserves_keyed_ops_for_kv_backends_and_recovers_gaps() {
     cluster.deliver_all();
     drv_b.drain_pending();
     assert_eq!(store_b.lock().get("s1"), Some(&rec1));
+    assert_eq!(handle_b.clock(), ver1.timestamp());
 
-    // Verify keyed Delete op metadata.
     let ver2 = handle_a.next_version();
     let tomb = TestRecord {
         key: "s1".to_string(),
@@ -167,7 +192,7 @@ fn state_sync_handle_preserves_keyed_ops_for_kv_backends_and_recovers_gaps() {
 }
 
 #[test]
-fn explicit_close_unregisters_topic_even_with_cloned_publisher() {
+fn explicit_close_unregisters_topic_and_rejects_further_publishes() {
     let cluster = InMemoryReplicaCluster::new();
     let bus = cluster.new_replica_with_id(7);
     let ch = bus.open_channel(ChannelSpec::new("test.close")).unwrap();
@@ -177,5 +202,33 @@ fn explicit_close_unregisters_topic_even_with_cloned_publisher() {
 
     pub1.close();
     assert!(cluster.registered_replicas("test.close").is_empty());
-    drop(pub2);
+    assert_eq!(
+        pub2.try_publish(vec![1, 2, 3]),
+        Err(ReplicaPublishError::Closed)
+    );
+    assert_eq!(pub2.request_snapshot(), Err(ReplicaPublishError::Closed));
+}
+
+#[tokio::test]
+async fn dropping_state_sync_handle_tears_down_task_without_reference_cycle() {
+    let cluster = InMemoryReplicaCluster::new();
+    let bus = cluster.new_replica_with_id(11);
+    let topic = StateSyncTopic::plugin("demo", "drop_clean").unwrap();
+
+    let handle = StateSyncHandle::<TestRecord>::open(
+        bus.as_ref(),
+        topic.clone(),
+        None,
+        Arc::new(|ctx, event| {
+            if let StateSyncEvent::Delta { item, .. } = event {
+                ctx.observe_version(item.version);
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(cluster.registered_replicas(topic.as_str()), vec![11]);
+
+    // Dropping the handle (without calling shutdown_now explicitly) must unregister cleanly.
+    drop(handle);
+    assert!(cluster.registered_replicas(topic.as_str()).is_empty());
 }
