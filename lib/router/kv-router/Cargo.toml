@@ -23,7 +23,7 @@ peer-recovery = ["dep:reqwest"]
 metrics = ["dep:prometheus", "dynamo-kv-indexer/export"]
 bench = ["dynamo-scheduler/bench", "dynamo-router-protocol/bench", "dynamo-kv-indexer/bench", "dynamo-worker-selection/bench"]
 # Test-only hooks consumed by dependent crates' tests; never enable in release.
-testing = ["dynamo-scheduler/testing", "dynamo-router-protocol/testing", "dynamo-kv-indexer/testing", "dynamo-slot-tracker/testing", "dynamo-session-affinity/testing", "dynamo-worker-selection/testing", "dynamo-admission/testing"]
+testing = ["dynamo-scheduler/testing", "dynamo-router-protocol/testing", "dynamo-kv-indexer/testing", "dynamo-slot-tracker/testing", "dynamo-session-affinity/testing", "dynamo-state-sync-core/testing", "dynamo-worker-selection/testing", "dynamo-admission/testing"]
 
 [dependencies]
 # repo
@@ -35,6 +35,7 @@ dynamo-kv-hints = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 dynamo-session-affinity = { workspace = true }
+dynamo-state-sync-core = { workspace = true }
 dynamo-worker-selection = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-tokens = { workspace = true }
