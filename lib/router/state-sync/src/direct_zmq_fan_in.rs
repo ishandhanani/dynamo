@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use dynamo_runtime::{
@@ -114,7 +114,7 @@ impl SequenceCursor {
 #[allow(clippy::too_many_arguments)]
 pub async fn start_direct_zmq_fan_in<H, O>(
     endpoint: Endpoint,
-    topic: &'static str,
+    topic: impl Into<Arc<str>>,
     rcvhwm: i32,
     excluded_publisher_id: Option<u64>,
     continuity_mode: ContinuityMode,
@@ -144,7 +144,7 @@ where
 pub(crate) async fn start_direct_zmq_fan_in_for_endpoint_id<H, O>(
     component: Component,
     endpoint_id: EndpointId,
-    topic: &'static str,
+    topic: impl Into<Arc<str>>,
     rcvhwm: i32,
     excluded_publisher_id: Option<u64>,
     continuity_mode: ContinuityMode,
@@ -180,7 +180,7 @@ where
 pub(crate) async fn start_direct_zmq_fan_in_async<H, F, O>(
     component: Component,
     endpoint_id: EndpointId,
-    topic: &'static str,
+    topic: impl Into<Arc<str>>,
     rcvhwm: i32,
     excluded_publisher_id: Option<u64>,
     continuity_mode: ContinuityMode,
@@ -194,10 +194,11 @@ where
     F: Future<Output = Result<()>> + Send + 'static,
     O: Fn(FanInObservation) + Clone + Send + Sync + 'static,
 {
+    let topic: Arc<str> = topic.into();
     let endpoints_per_sub = endpoints_per_sub_from_env()?;
     let query = DiscoveryQuery::EventChannels(EventChannelQuery::endpoint_topic(
         endpoint_id.clone(),
-        topic,
+        topic.as_ref(),
     ));
     let watch_cancel = cancellation_token.child_token();
     let initial_watch = component
@@ -206,7 +207,7 @@ where
         .list_and_watch(query.clone(), Some(watch_cancel.clone()))
         .await?;
     let mut group_pool = DirectZmqSubPool::new(
-        topic,
+        Arc::clone(&topic),
         endpoints_per_sub,
         rcvhwm,
         cancellation_token.child_token(),
@@ -234,7 +235,7 @@ where
 async fn run_supervisor<H, F, O>(
     component: Component,
     endpoint_id: EndpointId,
-    topic: &'static str,
+    topic: Arc<str>,
     query: DiscoveryQuery,
     group_pool: DirectZmqSubPool,
     excluded_publisher_id: Option<u64>,
@@ -271,7 +272,11 @@ async fn run_supervisor<H, F, O>(
             let watch = match watch {
                 Ok(watch) => watch,
                 Err(error) => {
-                    tracing::warn!(%error, topic, "failed to watch direct-ZMQ publishers");
+                    tracing::warn!(
+                        %error,
+                        topic = topic.as_ref(),
+                        "failed to watch direct-ZMQ publishers"
+                    );
                     if !sleep_or_cancel(retry_delay, &cancellation_token).await {
                         break;
                     }
@@ -309,7 +314,7 @@ async fn run_supervisor<H, F, O>(
 
             for event in events {
                 let Some(event) = event else {
-                    tracing::warn!(topic, "direct-ZMQ discovery watch ended");
+                    tracing::warn!(topic = topic.as_ref(), "direct-ZMQ discovery watch ended");
                     break 'watch;
                 };
 
@@ -319,14 +324,14 @@ async fn run_supervisor<H, F, O>(
                         topic: discovered_topic,
                         instance_id,
                         transport,
-                    })) if scope == expected_scope && discovered_topic == topic => {
+                    })) if scope == expected_scope && discovered_topic == topic.as_ref() => {
                         if excluded_publisher_id == Some(instance_id) {
                             continue;
                         }
                         let EventTransport::Zmq { endpoint } = transport else {
                             tracing::warn!(
                                 publisher_id = instance_id,
-                                topic,
+                                topic = topic.as_ref(),
                                 "ignoring non-ZMQ event channel in direct fan-in"
                             );
                             continue;
@@ -375,7 +380,7 @@ async fn run_supervisor<H, F, O>(
                             topic: discovered_topic,
                             instance_id,
                         },
-                    ))) if scope == expected_scope && discovered_topic == topic => {
+                    ))) if scope == expected_scope && discovered_topic == topic.as_ref() => {
                         resume_cursors.remove(&instance_id);
                         if let Some(source) = sources.remove(&instance_id) {
                             group_pool.forget_publisher(&source.endpoint);
@@ -387,7 +392,11 @@ async fn run_supervisor<H, F, O>(
                     | Ok(DiscoveryEvent::Removed(_))
                     | Ok(DiscoveryEvent::Resync(_)) => {}
                     Err(error) => {
-                        tracing::warn!(%error, topic, "direct-ZMQ discovery watch failed");
+                        tracing::warn!(
+                            %error,
+                            topic = topic.as_ref(),
+                            "direct-ZMQ discovery watch failed"
+                        );
                         break 'watch;
                     }
                 }

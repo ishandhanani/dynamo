@@ -4,7 +4,7 @@
 //! Event-plane [`ReplicaBus`] adapter backed by Dynamo's `EventPublisher` and
 //! `start_direct_zmq_fan_in` / `EventSubscriber`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -73,11 +73,11 @@ struct InlineDispatch {
     state: Mutex<PreOpenState>,
     max_pre_open: usize,
     dropped_inbound: Arc<AtomicU64>,
-    subject: &'static str,
+    subject: Arc<str>,
 }
 
 impl InlineDispatch {
-    fn new(subject: &'static str, max_pre_open: usize) -> Self {
+    fn new(subject: Arc<str>, max_pre_open: usize) -> Self {
         Self {
             closed: AtomicBool::new(false),
             attached: ArcSwapOption::empty(),
@@ -111,7 +111,7 @@ impl InlineDispatch {
                 if buf.len() < self.max_pre_open {
                     buf.push_back(item);
                 } else {
-                    record_inbound_drop(&self.dropped_inbound, self.subject, "pre_open");
+                    record_inbound_drop(&self.dropped_inbound, &self.subject, "pre_open");
                 }
             }
             PreOpenState::Attached | PreOpenState::Closed => {}
@@ -223,7 +223,7 @@ impl Drop for BusTasks {
 
 struct AsyncEventPlanePublisher {
     tasks: Arc<BusTasks>,
-    subject: &'static str,
+    subject: Arc<str>,
 }
 
 impl AsyncReplicaPublisher for AsyncEventPlanePublisher {
@@ -241,7 +241,7 @@ impl AsyncReplicaPublisher for AsyncEventPlanePublisher {
             publisher.publish_bytes_ref(payload).await.map_err(|error| {
                 tracing::trace!(
                     %error,
-                    subject = self.subject,
+                    subject = self.subject.as_ref(),
                     "failed to publish best-effort replica batch"
                 );
                 ReplicaPublishError::Transport(error.to_string())
@@ -278,7 +278,7 @@ fn validate_capacity(name: &str, capacity: usize) -> Result<usize> {
     Ok(clamped)
 }
 
-fn record_inbound_drop(counter: &AtomicU64, subject: &'static str, kind: &'static str) {
+fn record_inbound_drop(counter: &AtomicU64, subject: &str, kind: &'static str) {
     let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
     if total.is_power_of_two() {
         tracing::warn!(
@@ -299,7 +299,7 @@ fn record_inbound_drop(counter: &AtomicU64, subject: &'static str, kind: &'stati
 /// with no intermediate `mpsc` hop.
 pub struct EventPlaneSubjectBus {
     replica_id: u64,
-    subject: &'static str,
+    subject: Arc<str>,
     runtime: tokio::runtime::Handle,
     outbound_capacity: usize,
     inbound_capacity: usize,
@@ -310,7 +310,7 @@ pub struct EventPlaneSubjectBus {
 impl EventPlaneSubjectBus {
     pub async fn start(
         endpoint: Endpoint,
-        subject: &'static str,
+        subject: impl Into<Arc<str>>,
         rcvhwm: i32,
         outbound_capacity: usize,
         inbound_capacity: usize,
@@ -330,9 +330,10 @@ impl EventPlaneSubjectBus {
 
     pub async fn start_with_config(
         endpoint: Endpoint,
-        subject: &'static str,
+        subject: impl Into<Arc<str>>,
         config: EventPlaneBusConfig,
     ) -> Result<Self> {
+        let subject: Arc<str> = subject.into();
         ensure!(
             config.rcvhwm > 0,
             "rcvhwm must be positive, got {}",
@@ -343,10 +344,13 @@ impl EventPlaneSubjectBus {
 
         let transport_kind = endpoint.drt().default_event_transport_kind();
         let (publisher_slot, publisher_id) = if config.publishes_outbound {
-            let publisher =
-                EventPublisher::for_endpoint_with_transport(&endpoint, subject, transport_kind)
-                    .await
-                    .with_context(|| format!("create event publisher for subject `{subject}`"))?;
+            let publisher = EventPublisher::for_endpoint_with_transport(
+                &endpoint,
+                subject.as_ref(),
+                transport_kind,
+            )
+            .await
+            .with_context(|| format!("create event publisher for subject `{subject}`"))?;
             let id = publisher.publisher_id();
             (
                 Arc::new(ArcSwapOption::from(Some(Arc::new(publisher)))),
@@ -356,7 +360,7 @@ impl EventPlaneSubjectBus {
             (Arc::new(ArcSwapOption::empty()), None)
         };
 
-        let inbound = Arc::new(InlineDispatch::new(subject, inbound_capacity));
+        let inbound = Arc::new(InlineDispatch::new(Arc::clone(&subject), inbound_capacity));
         let cancel = config
             .cancel
             .map(|c| c.child_token())
@@ -375,6 +379,7 @@ impl EventPlaneSubjectBus {
             };
             let gap_inbound = Arc::clone(&inbound);
             let fan_in_observer = config.fan_in_observer;
+            let observer_subject = Arc::clone(&subject);
             let observer = move |observation: FanInObservation| {
                 if let Some(obs) = &fan_in_observer {
                     obs(observation);
@@ -389,7 +394,7 @@ impl EventPlaneSubjectBus {
                     FanInEvent::OutOfOrder if fan_in_observer.is_none() => tracing::warn!(
                         publisher_id = observation.publisher_id,
                         generation = observation.generation,
-                        subject,
+                        subject = observer_subject.as_ref(),
                         "direct-ZMQ replica source received a non-increasing sequence"
                     ),
                     _ => {}
@@ -397,7 +402,7 @@ impl EventPlaneSubjectBus {
             };
             start_direct_zmq_fan_in(
                 endpoint,
-                subject,
+                Arc::clone(&subject),
                 config.rcvhwm,
                 publisher_id,
                 ContinuityMode::TrackFromZero,
@@ -408,12 +413,16 @@ impl EventPlaneSubjectBus {
             .await
             .with_context(|| format!("start direct-ZMQ subscriber for subject `{subject}`"))?
         } else {
-            let mut subscriber =
-                EventSubscriber::for_endpoint_with_transport(&endpoint, subject, transport_kind)
-                    .await
-                    .with_context(|| format!("create event subscriber for subject `{subject}`"))?;
+            let mut subscriber = EventSubscriber::for_endpoint_with_transport(
+                &endpoint,
+                subject.as_ref(),
+                transport_kind,
+            )
+            .await
+            .with_context(|| format!("create event subscriber for subject `{subject}`"))?;
             let subscriber_cancel = cancel.clone();
             let sub_inbound = Arc::clone(&inbound);
+            let sub_subject = Arc::clone(&subject);
             tokio::spawn(async move {
                 loop {
                     let event = tokio::select! {
@@ -436,7 +445,7 @@ impl EventPlaneSubjectBus {
                         Err(error) => {
                             tracing::trace!(
                                 %error,
-                                subject,
+                                subject = sub_subject.as_ref(),
                                 "ignoring malformed replica event frame"
                             );
                         }
@@ -467,7 +476,7 @@ impl EventPlaneSubjectBus {
 
     pub async fn start_default(
         endpoint: Endpoint,
-        subject: &'static str,
+        subject: impl Into<Arc<str>>,
         rcvhwm: i32,
     ) -> Result<Self> {
         Self::start(
@@ -508,7 +517,7 @@ impl EventPlaneSubjectBus {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
         let publisher_cancel = self.tasks.cancel.clone();
         let publisher_slot = Arc::clone(&self.tasks.publisher_slot);
-        let subject = self.subject;
+        let subject = Arc::clone(&self.subject);
         let publisher_task = rt.spawn(async move {
             loop {
                 let payload = tokio::select! {
@@ -524,7 +533,7 @@ impl EventPlaneSubjectBus {
                 if let Err(error) = publisher.publish_bytes_ref(payload.as_ref()).await {
                     tracing::trace!(
                         %error,
-                        subject,
+                        subject = subject.as_ref(),
                         "failed to publish best-effort replica event"
                     );
                 }
@@ -567,7 +576,7 @@ impl ReplicaBus for EventPlaneSubjectBus {
         topic: &str,
         on_item: InboundHandler,
     ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
-        if topic != self.subject {
+        if topic != self.subject.as_ref() {
             return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
         }
         self.inbound.attach(topic, on_item)?;
@@ -591,7 +600,7 @@ impl ReplicaBus for EventPlaneSubjectBus {
         topic: &str,
         on_item: InboundHandler,
     ) -> Result<Option<Arc<dyn AsyncReplicaPublisher>>, ReplicaBusError> {
-        if topic != self.subject {
+        if topic != self.subject.as_ref() {
             return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
         }
         self.inbound.attach(topic, on_item)?;
@@ -602,21 +611,21 @@ impl ReplicaBus for EventPlaneSubjectBus {
 
         Ok(Some(Arc::new(AsyncEventPlanePublisher {
             tasks: Arc::clone(&self.tasks),
-            subject: self.subject,
+            subject: Arc::clone(&self.subject),
         })))
     }
 
     fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
-        if topic != self.subject {
+        if topic != self.subject.as_ref() {
             return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
         }
         let (tx, rx) = mpsc::channel(self.inbound_capacity);
         let drop_counter = self.inbound.dropped_counter();
-        let subject = self.subject;
+        let subject = Arc::clone(&self.subject);
         let handler: InboundHandler = Arc::new(move |item| match tx.try_send(item) {
             Ok(()) | Err(TrySendError::Closed(_)) => {}
             Err(TrySendError::Full(_)) => {
-                record_inbound_drop(&drop_counter, subject, "pull_channel");
+                record_inbound_drop(&drop_counter, &subject, "pull_channel");
             }
         });
         self.inbound.attach(topic, handler)?;
@@ -634,6 +643,226 @@ impl ReplicaBus for EventPlaneSubjectBus {
                 close_tasks.shutdown_now();
             }),
         )
+    }
+}
+
+fn validate_topic_name(topic: &str) -> Result<(), ReplicaBusError> {
+    if topic.is_empty()
+        || topic.starts_with('.')
+        || topic.ends_with('.')
+        || topic.contains("..")
+        || !topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
+    }
+    Ok(())
+}
+
+struct TopicBusState {
+    closed: AtomicBool,
+    topics: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// Multi-topic [`ReplicaBus`] over Dynamo's event plane for router plugins.
+///
+/// Opens zero network sockets at construction; each topic opened via
+/// [`ReplicaBus::open_inline`] or [`ReplicaBus::open_channel`] lazily starts a
+/// dedicated [`EventPlaneSubjectBus`] on that topic so independent plugins stay
+/// isolated without hardcoding plugin topic names in the router host.
+pub struct EventPlaneTopicBus {
+    replica_id: u64,
+    endpoint: Endpoint,
+    rcvhwm: i32,
+    outbound_capacity: usize,
+    inbound_capacity: usize,
+    runtime: tokio::runtime::Handle,
+    cancel: CancellationToken,
+    state: Arc<TopicBusState>,
+}
+
+impl EventPlaneTopicBus {
+    pub fn new(endpoint: Endpoint, rcvhwm: i32, cancel: CancellationToken) -> Result<Self> {
+        ensure!(rcvhwm > 0, "rcvhwm must be positive, got {rcvhwm}");
+        let runtime = tokio::runtime::Handle::try_current()
+            .context("EventPlaneTopicBus requires an active Tokio runtime")?;
+        Ok(Self {
+            replica_id: rand::random::<u64>() | 1,
+            endpoint,
+            rcvhwm,
+            outbound_capacity: DEFAULT_CHANNEL_CAPACITY,
+            inbound_capacity: DEFAULT_CHANNEL_CAPACITY,
+            runtime,
+            cancel,
+            state: Arc::new(TopicBusState {
+                closed: AtomicBool::new(false),
+                topics: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
+    pub fn shutdown_now(&self) {
+        self.state.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+        let tokens: Vec<CancellationToken> = self
+            .state
+            .topics
+            .lock()
+            .drain()
+            .map(|(_, token)| token)
+            .collect();
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
+    fn open_topic(
+        &self,
+        topic: &str,
+        on_item: InboundHandler,
+    ) -> Result<ReplicaPublisher, ReplicaBusError> {
+        validate_topic_name(topic)?;
+        let topic_cancel = {
+            let mut topics = self.state.topics.lock();
+            if self.state.closed.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+                return Err(ReplicaBusError::Closed);
+            }
+            if topics.contains_key(topic) {
+                return Err(ReplicaBusError::DuplicateTopic(topic.to_string()));
+            }
+            let token = self.cancel.child_token();
+            topics.insert(topic.to_string(), token.clone());
+            token
+        };
+
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
+        let endpoint = self.endpoint.clone();
+        let rcvhwm = self.rcvhwm;
+        let outbound_capacity = self.outbound_capacity;
+        let inbound_capacity = self.inbound_capacity;
+        let topic_arc: Arc<str> = Arc::from(topic);
+        let task_cancel = topic_cancel.clone();
+        let task_state = Arc::clone(&self.state);
+        self.runtime.spawn(async move {
+            let bus = match EventPlaneSubjectBus::start_with_config(
+                endpoint,
+                Arc::clone(&topic_arc),
+                EventPlaneBusConfig {
+                    rcvhwm,
+                    outbound_capacity,
+                    inbound_capacity,
+                    cancel: Some(task_cancel.clone()),
+                    ..EventPlaneBusConfig::default()
+                },
+            )
+            .await
+            {
+                Ok(bus) => bus,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        topic = topic_arc.as_ref(),
+                        "failed to start plugin event-plane topic bus"
+                    );
+                    task_cancel.cancel();
+                    task_state.topics.lock().remove(topic_arc.as_ref());
+                    return;
+                }
+            };
+            let async_pub = match bus.open_inline_async(topic_arc.as_ref(), on_item) {
+                Ok(Some(publisher)) => publisher,
+                Ok(None) => {
+                    bus.shutdown_now();
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        topic = topic_arc.as_ref(),
+                        "failed to attach inline handler on plugin event-plane topic bus"
+                    );
+                    bus.shutdown_now();
+                    return;
+                }
+            };
+            loop {
+                let payload = tokio::select! {
+                    _ = task_cancel.cancelled() => break,
+                    payload = outbound_rx.recv() => match payload {
+                        Some(payload) => payload,
+                        None => break,
+                    },
+                };
+                if let Err(ReplicaPublishError::Closed) =
+                    async_pub.publish_bytes(payload.as_ref()).await
+                {
+                    break;
+                }
+            }
+            async_pub.close();
+            bus.shutdown_now();
+        });
+
+        let send_cancel = topic_cancel.clone();
+        let close_state = Arc::clone(&self.state);
+        let close_topic = topic.to_string();
+        Ok(
+            ReplicaPublisher::new_with_reserve(self.replica_id, move |encode| {
+                if send_cancel.is_cancelled() {
+                    return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
+                }
+                let permit = outbound_tx.try_reserve().map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(()) => {
+                        ReplicaMessageError::Publish(ReplicaPublishError::Full)
+                    }
+                    mpsc::error::TrySendError::Closed(()) => {
+                        ReplicaMessageError::Publish(ReplicaPublishError::Closed)
+                    }
+                })?;
+                let payload = encode()?;
+                permit.send(payload);
+                Ok(())
+            })
+            .with_close(move || {
+                topic_cancel.cancel();
+                close_state.topics.lock().remove(&close_topic);
+            }),
+        )
+    }
+}
+
+impl Drop for EventPlaneTopicBus {
+    fn drop(&mut self) {
+        self.shutdown_now();
+    }
+}
+
+impl ReplicaBus for EventPlaneTopicBus {
+    fn replica_id(&self) -> u64 {
+        self.replica_id
+    }
+
+    fn open_inline(
+        &self,
+        topic: &str,
+        on_item: InboundHandler,
+    ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
+        self.open_topic(topic, on_item).map(Some)
+    }
+
+    fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
+        let (tx, rx) = mpsc::channel(self.inbound_capacity);
+        let drop_counter = Arc::new(AtomicU64::new(0));
+        let subject: Arc<str> = Arc::from(topic);
+        let handler: InboundHandler = Arc::new(move |item| match tx.try_send(item) {
+            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Full(_)) => {
+                record_inbound_drop(&drop_counter, &subject, "pull_channel");
+            }
+        });
+        let publisher = self.open_topic(topic, handler)?;
+        Ok(ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)))
     }
 }
 
@@ -810,6 +1039,84 @@ mod tests {
                 assert_eq!(received.source_id, bus_a.replica_id());
                 assert_eq!(received.payload, Bytes::from_static(b"hello"));
 
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), sub_a.recv())
+                        .await
+                        .is_err()
+                );
+
+                bus_a.shutdown_now();
+                bus_b.shutdown_now();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn event_plane_topic_bus_replicates_custom_plugin_topic() {
+        temp_env::async_with_vars(
+            [
+                ("DYN_EVENT_PLANE", Some("zmq")),
+                ("DYN_ZMQ_BROKER_ENABLED", None::<&str>),
+                ("DYN_ZMQ_BROKER_URL", None::<&str>),
+            ],
+            async {
+                let runtime = Runtime::from_current().unwrap();
+                let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                    .await
+                    .unwrap();
+                let endpoint = drt
+                    .namespace(format!("topic-bus-rt-{}", uuid::Uuid::new_v4()))
+                    .unwrap()
+                    .component("workers")
+                    .unwrap()
+                    .endpoint("generate");
+
+                let bus_a = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
+                    .expect("topic bus A");
+                let bus_b = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
+                    .expect("topic bus B");
+
+                assert!(matches!(
+                    bus_a.open_channel("bad topic"),
+                    Err(ReplicaBusError::UnsupportedTopic(_))
+                ));
+
+                const PLUGIN_TOPIC: &str = "plugin.thunderagent.programs.v1";
+                let (pub_a, mut sub_a) = bus_a.open_channel(PLUGIN_TOPIC).unwrap().split();
+                let (_pub_b, mut sub_b) = bus_b.open_channel(PLUGIN_TOPIC).unwrap().split();
+                assert!(matches!(
+                    bus_a.open_channel(PLUGIN_TOPIC),
+                    Err(ReplicaBusError::DuplicateTopic(_))
+                ));
+
+                let query = DiscoveryQuery::EventChannels(EventChannelQuery::endpoint_topic(
+                    endpoint.id(),
+                    PLUGIN_TOPIC,
+                ));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while drt.discovery().list(query.clone()).await.unwrap().len() < 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("both topic bus publishers should register in discovery");
+
+                let received = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let _ = pub_a.try_publish(Bytes::from_static(b"program-v1"));
+                        if let Ok(Some(InboundItem::Message(env))) =
+                            tokio::time::timeout(Duration::from_millis(25), sub_b.recv()).await
+                        {
+                            break env;
+                        }
+                    }
+                })
+                .await
+                .expect("bus B should receive plugin topic frame from bus A");
+
+                assert_eq!(received.payload, Bytes::from_static(b"program-v1"));
                 assert!(
                     tokio::time::timeout(Duration::from_millis(100), sub_a.recv())
                         .await

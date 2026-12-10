@@ -224,13 +224,8 @@ impl ThunderAgentClassifier {
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let replica_id = replica_bus.as_ref().map(|bus| bus.replica_id());
-        tracing::info!(
-            target: "thunderagent",
-            resume_timeout_seconds = config.resume_timeout_seconds,
-            max_tracked_requests = config.max_tracked_requests,
-            replica_sync = replica_id.is_some(),
-            "ThunderAgent admission enabled"
-        );
+        let resume_timeout_seconds = config.resume_timeout_seconds;
+        let max_tracked_requests = config.max_tracked_requests;
         let inner = Arc::new(Inner {
             state: Mutex::new(State::new_with_sync(config, replica_id)),
             capacity_provider,
@@ -257,6 +252,13 @@ impl ThunderAgentClassifier {
                 }
             }
         }
+        tracing::info!(
+            target: "thunderagent",
+            resume_timeout_seconds,
+            max_tracked_requests,
+            replica_sync = inner.sync.get().is_some(),
+            "ThunderAgent admission enabled"
+        );
         Ok(Self { inner })
     }
 }

@@ -828,7 +828,7 @@ pub struct KvRouter {
     /// Optional session-aware logical prefix index.
     session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
     /// Replica bus attached to [`RequestClassifierContext`] when router replica sync is enabled.
-    classifier_replica_bus: Option<Arc<dynamo_state_sync::replica_bus::EventPlaneSubjectBus>>,
+    classifier_replica_bus: Option<Arc<dynamo_state_sync::replica_bus::EventPlaneTopicBus>>,
 }
 
 fn resolve_tracking_model_name(
@@ -1156,18 +1156,16 @@ impl KvRouter {
         }
 
         let classifier_replica_bus = if kv_router_config.router_replica_sync {
-            match dynamo_state_sync::replica_bus::EventPlaneSubjectBus::start_default(
+            match dynamo_state_sync::replica_bus::EventPlaneTopicBus::new(
                 endpoint.clone(),
-                "router_classifier_replica_sync",
                 1_024,
-            )
-            .await
-            {
+                cancellation_token.child_token(),
+            ) {
                 Ok(bus) => Some(Arc::new(bus)),
                 Err(error) => {
                     tracing::warn!(
                         %error,
-                        "failed to start classifier replica bus; request classifiers will run local-only"
+                        "failed to initialize classifier replica bus; request classifiers will run local-only"
                     );
                     None
                 }
