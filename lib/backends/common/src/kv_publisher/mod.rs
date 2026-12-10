@@ -700,6 +700,18 @@ impl KvEventPublisher {
         self.local_indexer.clone()
     }
 
+    pub fn record_session_affinity(
+        &self,
+        session_id: String,
+        dp_rank: Option<DpRank>,
+        sequence: u64,
+        writer_id: u64,
+    ) {
+        if let Some(indexer) = &self.local_indexer {
+            indexer.record_session_affinity(session_id, dp_rank, sequence, writer_id);
+        }
+    }
+
     /// Wait for local publication and discovery initialization, not a remote event.
     pub async fn ready(&mut self) -> Result<()> {
         if let Some(startup) = self.startup.take() {

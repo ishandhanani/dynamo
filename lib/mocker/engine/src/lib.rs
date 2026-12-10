@@ -173,7 +173,7 @@ impl ResponseReplayTable {
 }
 
 /// Wrapper to adapt KvEventPublisher to the KvCacheEventSink trait
-struct KvEventSinkAdapter(KvEventPublisher);
+struct KvEventSinkAdapter(Arc<KvEventPublisher>);
 
 impl KvCacheEventSink for KvEventSinkAdapter {
     fn publish_batch_with_metadata(&self, events: Vec<RawKvEvent>) -> anyhow::Result<()> {
@@ -301,8 +301,8 @@ struct MockerExecutionContext {
     handoff_tasks: TaskTracker,
     metrics_tasks: TaskTracker,
     native_metrics: Arc<NativeMockerMetrics>,
-    /// Keep ZMQ relay publishers alive until their engines finish shutting down.
-    _relay_publishers: OnceCell<Vec<Option<KvEventPublisher>>>,
+    /// Keep per-rank KV event publishers alive and accessible for session-affinity recording.
+    _relay_publishers: OnceCell<Vec<Option<Arc<KvEventPublisher>>>>,
     /// Forward pass metrics publisher (kept alive for the engine lifetime).
     _fpm_publisher: OnceCell<dynamo_fpm::FpmDirectPublisher>,
 }
@@ -679,7 +679,7 @@ impl MockerExecutionContext {
         fpm_sinks: Vec<dynamo_mocker::common::protocols::FpmPublisher>,
     ) -> Result<(
         Vec<LiveEngine>,
-        Vec<Option<KvEventPublisher>>,
+        Vec<Option<Arc<KvEventPublisher>>>,
         Vec<Arc<Semaphore>>,
     )> {
         let args = &self.engine_args;
@@ -690,7 +690,7 @@ impl MockerExecutionContext {
         for (dp_rank, fpm_publisher) in (0..args.dp_size).zip(fpm_sinks) {
             let (kv_event_publishers, relay_publisher): (
                 KvEventPublishers,
-                Option<KvEventPublisher>,
+                Option<Arc<KvEventPublisher>>,
             ) = match endpoint {
                 Some(endpoint) if args.runtime.zmq_kv_events_port.is_some() => {
                     let zmq_port = args.runtime.zmq_kv_events_port.unwrap() + dp_rank as u16;
@@ -730,7 +730,7 @@ impl MockerExecutionContext {
                                         None,
                                         Some(Arc::new(sink) as Arc<dyn RawKvEventSink>),
                                     ),
-                                    Some(publisher),
+                                    Some(Arc::new(publisher)),
                                 ),
                                 Err(e) => {
                                     tracing::error!(
@@ -757,14 +757,17 @@ impl MockerExecutionContext {
                         dp_rank,
                         None,
                     ) {
-                        Ok(publisher) => (
-                            KvEventPublishers::new(
-                                Some(Arc::new(KvEventSinkAdapter(publisher))
-                                    as Arc<dyn KvCacheEventSink>),
-                                None,
-                            ),
-                            None,
-                        ),
+                        Ok(publisher) => {
+                            let publisher = Arc::new(publisher);
+                            (
+                                KvEventPublishers::new(
+                                    Some(Arc::new(KvEventSinkAdapter(Arc::clone(&publisher)))
+                                        as Arc<dyn KvCacheEventSink>),
+                                    None,
+                                ),
+                                Some(publisher),
+                            )
+                        }
                         Err(e) => {
                             tracing::error!(
                                 "Failed to create KV event publisher for dp_rank {dp_rank}: {e}"
@@ -906,6 +909,22 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let native_sglang_terminal = native_sglang.is_some();
 
         let dp_rank = self.resolve_dp_rank(&request);
+        if let Some(stamp) = request
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.session_affinity.as_ref())
+            && let Some(publisher) = self
+                ._relay_publishers
+                .get()
+                .and_then(|pubs| pubs.get(dp_rank as usize).and_then(|p| p.as_ref()))
+        {
+            publisher.record_session_affinity(
+                stamp.session_id.clone(),
+                request.routing.as_ref().and_then(|r| r.dp_rank),
+                stamp.sequence,
+                stamp.writer_id,
+            );
+        }
 
         // A client can pick dp_rank with `x-dynamo-dp-rank` plus an explicit worker.
         if dp_rank >= self.engine_args.dp_size {
