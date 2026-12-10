@@ -1562,4 +1562,35 @@ mod tests {
         assert_eq!(legacy.session_id, "root");
         assert!(legacy.compaction.is_none());
     }
+
+    #[test]
+    fn routing_hints_session_affinity_n2_cross_version_roundtrip() {
+        // Old payload without `session_affinity` deserializes into new `RoutingHints`.
+        let old: RoutingHints = serde_json::from_str(r#"{"dp_rank":2}"#).unwrap();
+        assert_eq!(old.dp_rank, Some(2));
+        assert!(old.session_affinity.is_none());
+        let wire_none = serde_json::to_value(&old).unwrap();
+        assert!(wire_none.get("session_affinity").is_none());
+
+        // New payload with `session_affinity` deserializes cleanly into an older reader.
+        #[derive(Deserialize)]
+        struct LegacyRoutingHints {
+            dp_rank: Option<u32>,
+        }
+        let new = RoutingHints {
+            dp_rank: Some(2),
+            session_affinity: Some(SessionAffinityStamp {
+                session_id: "sess-1".to_string(),
+                sequence: 42,
+                writer_id: 7,
+            }),
+            ..Default::default()
+        };
+        let wire_some = serde_json::to_value(&new).unwrap();
+        let legacy: LegacyRoutingHints = serde_json::from_value(wire_some.clone()).unwrap();
+        assert_eq!(legacy.dp_rank, Some(2));
+
+        let roundtrip: RoutingHints = serde_json::from_value(wire_some).unwrap();
+        assert_eq!(roundtrip.session_affinity, new.session_affinity);
+    }
 }
