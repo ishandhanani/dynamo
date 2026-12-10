@@ -46,6 +46,18 @@ impl PublisherHandles {
         self.first_token_source.clone()
     }
 
+    pub(crate) fn local_indexers(
+        &self,
+    ) -> std::collections::HashMap<
+        dynamo_router_protocol::worker::DpRank,
+        Arc<dynamo_kv_indexer::host::LocalKvIndexer>,
+    > {
+        self.kv_publishers
+            .iter()
+            .filter_map(|p| p.local_indexer().map(|idx| (p.dp_rank(), idx)))
+            .collect()
+    }
+
     pub(crate) fn lifecycle_only(first_token_source: Option<FirstTokenSource>) -> Self {
         Self {
             kv_publishers: Vec::new(),

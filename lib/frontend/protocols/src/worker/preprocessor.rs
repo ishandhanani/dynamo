@@ -32,6 +32,16 @@ pub const RELEASE_ENCODER_RESULT: &str = "release_encoder_result";
 /// Deployment metadata for consumers that cannot encode media inline.
 pub const REQUIRES_ENCODER_RESULT: &str = "requires_encoder_result";
 
+/// Versioned session-affinity stamp forwarded from a frontend router to the
+/// chosen worker so the worker's local indexer can return active/idle session
+/// bindings when a newly booted router recovers.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SessionAffinityStamp {
+    pub session_id: String,
+    pub sequence: u64,
+    pub writer_id: u64,
+}
+
 /// Routing hints for directing requests to specific workers.
 /// These fields are extracted from nvext and used by the router to determine
 /// which worker(s) should handle the request.
@@ -102,6 +112,11 @@ pub struct RoutingHints {
     /// Request routing constraints used for worker compatibility and soft preference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_constraints: Option<RoutingConstraints>,
+
+    /// Versioned session-affinity stamp recorded by the worker's local indexer
+    /// for cold-boot router recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_affinity: Option<SessionAffinityStamp>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

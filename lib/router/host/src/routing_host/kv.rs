@@ -534,7 +534,7 @@ impl RoutingHost {
         phase: RequestPhase,
         mut guard: RequestGuard,
         budget: &CleanupBudget,
-        affinity: Option<Hold>,
+        mut affinity: Option<Hold>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
         let context_id = request.context().id().to_string();
         let request_context = request.context().clone();
@@ -557,6 +557,15 @@ impl RoutingHost {
         backend_input.stamp_elapsed_since_arrival();
         if let Some(priority) = selection.backend_priority {
             backend_input.routing_mut().priority = Some(priority);
+        }
+        if let Some((session_id, version)) = affinity.as_mut().and_then(Hold::stamp_version) {
+            backend_input.routing_mut().session_affinity = Some(
+                dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp {
+                    session_id: session_id.to_string(),
+                    sequence: version.sequence,
+                    writer_id: version.writer_id,
+                },
+            );
         }
         let updated_request = context.map(|_| backend_input);
         guard.begin_dispatch(&phase_label, updated_request.content());

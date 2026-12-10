@@ -159,6 +159,16 @@ impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, an
             request
         );
 
+        if matches!(request.kind, WorkerKvQueryKind::SessionSnapshot) {
+            return Ok(single_response(
+                WorkerKvQueryResponse::SessionSnapshot {
+                    worker_id: self.worker_id,
+                    sessions: self.local_indexer.session_affinity_snapshot(),
+                },
+                ctx.context(),
+            ));
+        }
+
         if let WorkerKvQueryKind::Status {
             expected,
             expected_attachment_generation,
@@ -236,7 +246,9 @@ impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, an
                 }
                 Some((expected.clone(), *expected_attachment_generation))
             }
-            WorkerKvQueryKind::Recovery | WorkerKvQueryKind::Status { .. } => None,
+            WorkerKvQueryKind::Recovery
+            | WorkerKvQueryKind::Status { .. }
+            | WorkerKvQueryKind::SessionSnapshot => None,
         };
 
         let recovery_attachment = if let Some((expected, expected_generation)) =
@@ -712,5 +724,49 @@ mod tests {
             false,
         );
         assert!(matches!(incremental, WorkerKvQueryResponse::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn session_snapshot_query_returns_recorded_worker_sessions() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let metrics = Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered());
+        let local_indexer = Arc::new(LocalKvIndexer::new(cancel, 16, metrics, 64));
+        local_indexer.record_session_affinity("sess-a".to_string(), Some(0), 10, 1);
+        local_indexer.record_session_affinity("sess-a".to_string(), Some(0), 5, 1);
+        local_indexer.record_session_affinity("sess-b".to_string(), Some(1), 20, 2);
+
+        let engine = WorkerKvQueryEngine {
+            worker_id: 42,
+            dp_rank: 0,
+            local_indexer,
+            status: None,
+            processing_semaphore: Arc::new(Semaphore::new(1)),
+        };
+        let req = SingleIn::new(WorkerKvQueryRequest {
+            worker_id: 42,
+            dp_rank: 0,
+            start_event_id: None,
+            end_event_id: None,
+            supports_tree_dump_failed: true,
+            kind: WorkerKvQueryKind::SessionSnapshot,
+        });
+        let mut out = engine.generate(req).await.unwrap();
+        let reply = out.next().await.unwrap();
+        match reply.0 {
+            WorkerKvQueryResponse::SessionSnapshot {
+                worker_id,
+                mut sessions,
+            } => {
+                assert_eq!(worker_id, 42);
+                sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                assert_eq!(sessions.len(), 2);
+                assert_eq!(sessions[0].session_id, "sess-a");
+                assert_eq!(sessions[0].sequence, 10);
+                assert_eq!(sessions[1].session_id, "sess-b");
+                assert_eq!(sessions[1].dp_rank, Some(1));
+                assert_eq!(sessions[1].sequence, 20);
+            }
+            other => panic!("expected SessionSnapshot, got {other:?}"),
+        }
     }
 }

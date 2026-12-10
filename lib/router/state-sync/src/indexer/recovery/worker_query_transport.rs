@@ -8,13 +8,15 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use dynamo_kv_indexer::host::{
     KvStateAgentIdentity, KvStateAgentStatus, WorkerKvQueryKind, WorkerKvQueryRequest,
-    WorkerKvQueryResponse,
+    WorkerKvQueryResponse, WorkerSessionAffinityEntry,
 };
 use dynamo_router_protocol::worker::{DpRank, WorkerId};
 use dynamo_runtime::{
     component::{Component, Instance},
+    discovery::DiscoveryQuery,
     pipeline::{AddressedPushRouter, AddressedRequest, AsyncEngine, ManyOut, SingleIn},
     protocols::maybe_error::MaybeError,
+    traits::DistributedRuntimeProvider,
 };
 use futures::StreamExt;
 
@@ -147,8 +149,76 @@ impl WorkerQueryTransport for RuntimeWorkerQueryTransport {
             supports_tree_dump_failed: true,
             kind: WorkerKvQueryKind::Recovery,
         };
-        self.query(target, request).await.with_context(|| {
+        let response = self.query(target, request).await.with_context(|| {
             format!("worker KV recovery query failed for worker {worker_id} rank {dp_rank}")
-        })
+        })?;
+        Ok(response)
     }
+}
+
+/// Query every discovered `worker_kv_query_source_*` endpoint on `component` for its
+/// recorded session-affinity snapshot. Older N-2 workers that do not understand
+/// `WorkerKvQueryKind::SessionSnapshot` are skipped gracefully.
+pub async fn recover_worker_session_affinity(
+    component: &Component,
+    timeout: Duration,
+) -> Result<Vec<(WorkerId, WorkerSessionAffinityEntry)>> {
+    const WORKER_KV_QUERY_ENDPOINT_PREFIX: &str = "worker_kv_query_source_";
+
+    let transport = RuntimeWorkerQueryTransport::new(component).await?;
+    let instances = component
+        .drt()
+        .discovery()
+        .list(DiscoveryQuery::ComponentEndpoints {
+            namespace: component.namespace().name(),
+            component: component.name().to_string(),
+        })
+        .await?;
+
+    let mut recovered = Vec::new();
+    for spec in instances {
+        let dynamo_runtime::discovery::DiscoveryInstance::Endpoint(instance) = spec else {
+            continue;
+        };
+        if !instance
+            .endpoint
+            .starts_with(WORKER_KV_QUERY_ENDPOINT_PREFIX)
+        {
+            continue;
+        }
+        let instance_id = instance.instance_id;
+        let request = WorkerKvQueryRequest {
+            worker_id: instance_id,
+            dp_rank: 0,
+            start_event_id: None,
+            end_event_id: None,
+            supports_tree_dump_failed: true,
+            kind: WorkerKvQueryKind::SessionSnapshot,
+        };
+        match tokio::time::timeout(timeout, transport.query(instance, request)).await {
+            Ok(Ok(WorkerKvQueryResponse::SessionSnapshot {
+                worker_id,
+                sessions,
+            })) => {
+                for entry in sessions {
+                    recovered.push((worker_id, entry));
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    %error,
+                    instance_id,
+                    "skipping worker session-affinity recovery (unsupported or unavailable)"
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    instance_id,
+                    "timed out querying worker session-affinity snapshot"
+                );
+            }
+        }
+    }
+    Ok(recovered)
 }

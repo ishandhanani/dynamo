@@ -7,7 +7,7 @@
 //! list is the host contract. The DC relay has its own contract: the re-export list at the root
 //! of the `cuckoo` module, whose submodules are private.
 
-pub use crate::api::{KvStateProtocolVersion, WorkerKvQueryResponse};
+pub use crate::api::{KvStateProtocolVersion, WorkerKvQueryResponse, WorkerSessionAffinityEntry};
 pub use crate::approximate_lru::{
     ApproximateAcquireMode, ApproximateLruBlock, ApproximateLruLease, ApproximateLruStats,
     ApproximateRetentionConfig,

@@ -38,6 +38,62 @@ impl ReplicaSyncRuntime {
             anyhow::bail!("session affinity table already has a replica sink installed");
         };
 
+        let recovered_table = table.downgrade();
+        let component = client.endpoint.component().clone();
+        let accept_instances = client.instance_source.as_ref().clone();
+        tokio::spawn(async move {
+            match dynamo_state_sync::indexer::recover_worker_session_affinity(
+                &component,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            {
+                Ok(entries) => {
+                    let Some(table) = recovered_table.upgrade() else {
+                        return;
+                    };
+                    let mut applied = 0usize;
+                    for (worker_id, entry) in entries {
+                        let known = accept_instances
+                            .borrow()
+                            .iter()
+                            .any(|instance| instance.id() == worker_id);
+                        let version = dynamo_session_affinity::host::AffinityVersion {
+                            sequence: entry.sequence,
+                            writer_id: entry.writer_id,
+                        };
+                        if !known {
+                            table.observe_replica_sequence(version.sequence);
+                            continue;
+                        }
+                        let target = dynamo_session_affinity::host::AffinityTarget::new(
+                            worker_id,
+                            entry.dp_rank,
+                        );
+                        table.apply_recovered_binding(
+                            entry.session_id,
+                            target,
+                            version,
+                            entry.idle_ms,
+                        );
+                        applied += 1;
+                    }
+                    if applied > 0 {
+                        tracing::info!(
+                            recovered_sessions = applied,
+                            "recovered session-affinity bindings from workers"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        "worker session-affinity boot recovery skipped"
+                    );
+                }
+            }
+        });
+
         Ok(Self { bus, handle })
     }
 }

@@ -283,6 +283,8 @@ pub struct KvEventPublisher {
     cancellation_token: CancellationToken,
     /// The ID of the local worker emitting placement events.
     worker_id: WorkerId,
+    dp_rank: DpRank,
+    local_indexer: Option<Arc<LocalKvIndexer>>,
     /// The channel to send events to.
     tx: mpsc::UnboundedSender<PublisherInput>,
     /// Internal monotonic event ID counter. Shared with the ZMQ listener if present.
@@ -681,11 +683,21 @@ impl KvEventPublisher {
             source,
             cancellation_token,
             worker_id,
+            dp_rank,
+            local_indexer,
             tx,
             next_event_id,
             startup: Some(startup),
             processor_handle: parking_lot::Mutex::new(Some(processor_handle)),
         })
+    }
+
+    pub fn dp_rank(&self) -> DpRank {
+        self.dp_rank
+    }
+
+    pub fn local_indexer(&self) -> Option<Arc<LocalKvIndexer>> {
+        self.local_indexer.clone()
     }
 
     /// Wait for local publication and discovery initialization, not a remote event.

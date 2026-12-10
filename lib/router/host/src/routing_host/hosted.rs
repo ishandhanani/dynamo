@@ -220,6 +220,15 @@ impl RoutingHost {
 
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
+        if let Some((session_id, version)) = operation.as_mut().and_then(Hold::stamp_version) {
+            request.routing_mut().session_affinity = Some(
+                dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp {
+                    session_id: session_id.to_string(),
+                    sequence: version.sequence,
+                    writer_id: version.writer_id,
+                },
+            );
+        }
         guard.begin_dispatch(&phase_label, request.content());
         let dispatch_result = if is_direct && !has_affinity_session {
             let target = target_constraint.expect("Direct routing requires an explicit target");

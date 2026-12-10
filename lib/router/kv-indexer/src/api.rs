@@ -64,6 +64,19 @@ pub struct KvStateRecoveryReceipt {
     pub recovered_through_cursor: u64,
 }
 
+/// One session-affinity binding recorded by a worker for cold-boot router recovery.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSessionAffinityEntry {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_rank: Option<DpRank>,
+    pub sequence: u64,
+    pub writer_id: u64,
+    /// Milliseconds elapsed since the worker last saw a request for this session
+    /// (measured on the worker's own monotonic clock so recovery needs no NTP sync).
+    pub idle_ms: u64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerKvQueryKind {
@@ -77,6 +90,8 @@ pub enum WorkerKvQueryKind {
         expected: KvStateAgentIdentity,
         expected_attachment_generation: Option<u64>,
     },
+    /// Pull-only snapshot of session-affinity bindings recorded on this worker.
+    SessionSnapshot,
 }
 
 /// Request to query a worker's local KV indexer.
@@ -155,6 +170,11 @@ pub enum WorkerKvQueryResponse {
         requested_start: Option<u64>,
         requested_end: Option<u64>,
         newest_available: u64,
+    },
+    /// Pull-only snapshot of session-affinity bindings recorded on this worker.
+    SessionSnapshot {
+        worker_id: WorkerId,
+        sessions: Vec<WorkerSessionAffinityEntry>,
     },
     /// Invalid range: end_id < start_id
     InvalidRange { start_id: u64, end_id: u64 },

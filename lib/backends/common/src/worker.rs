@@ -1171,6 +1171,12 @@ impl Worker {
                 {
                     engine_adapter = engine_adapter.with_first_token_source(source);
                 }
+                if let Some(publishers) = self.publishers.as_ref() {
+                    let indexers = publishers.local_indexers();
+                    if !indexers.is_empty() {
+                        engine_adapter = engine_adapter.with_local_indexers(indexers);
+                    }
+                }
                 let engine_adapter = Arc::new(engine_adapter);
                 let lifecycle_role = match self.config.disaggregation_mode {
                     DisaggregationMode::Prefill => LifecycleOperationRole::Prefill,

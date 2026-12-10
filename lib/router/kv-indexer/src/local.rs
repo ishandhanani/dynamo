@@ -16,6 +16,7 @@ use super::{
     KvIndexerMetrics, KvRouterError, LowerTierIndexer, ThreadPoolIndexer, WorkerKvQueryResponse,
     record_unsupported_residency_event,
 };
+use crate::api::WorkerSessionAffinityEntry;
 use crate::prelude::*;
 
 type LowerTierRegistry = Arc<Mutex<HashMap<StorageTier, Arc<ThreadPoolIndexer<LowerTierIndexer>>>>>;
@@ -260,6 +261,75 @@ impl Drop for DumpBuild {
     }
 }
 
+const MAX_WORKER_SESSION_AFFINITY_ENTRIES: usize = 65_536;
+
+struct StoredWorkerSession {
+    dp_rank: Option<DpRank>,
+    sequence: u64,
+    writer_id: u64,
+    last_seen: std::time::Instant,
+}
+
+#[derive(Default)]
+struct WorkerSessionTable {
+    entries: HashMap<String, StoredWorkerSession>,
+}
+
+impl WorkerSessionTable {
+    fn record(
+        &mut self,
+        session_id: String,
+        dp_rank: Option<DpRank>,
+        sequence: u64,
+        writer_id: u64,
+    ) {
+        let now = std::time::Instant::now();
+        let incoming_ver = (sequence, writer_id);
+        if let Some(existing) = self.entries.get_mut(&session_id) {
+            let current_ver = (existing.sequence, existing.writer_id);
+            if incoming_ver >= current_ver {
+                existing.dp_rank = dp_rank;
+                existing.sequence = sequence;
+                existing.writer_id = writer_id;
+                existing.last_seen = now;
+            }
+            return;
+        }
+        if self.entries.len() >= MAX_WORKER_SESSION_AFFINITY_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            session_id,
+            StoredWorkerSession {
+                dp_rank,
+                sequence,
+                writer_id,
+                last_seen: now,
+            },
+        );
+    }
+
+    fn snapshot(&self) -> Vec<WorkerSessionAffinityEntry> {
+        let now = std::time::Instant::now();
+        self.entries
+            .iter()
+            .map(|(session_id, entry)| WorkerSessionAffinityEntry {
+                session_id: session_id.clone(),
+                dp_rank: entry.dp_rank,
+                sequence: entry.sequence,
+                writer_id: entry.writer_id,
+                idle_ms: now.saturating_duration_since(entry.last_seen).as_millis() as u64,
+            })
+            .collect()
+    }
+}
+
 /// A thin wrapper around KvIndexer that buffers recent events
 /// (e.g. which may be queued by router upon startup)
 ///
@@ -272,6 +342,8 @@ pub struct LocalKvIndexer {
     /// Recent-event buffer, cached recovery snapshot, and single-flight dump state.
     /// Never held across `.await`.
     recovery: Arc<parking_lot::Mutex<RecoveryState>>,
+    /// Session-affinity bindings observed on this worker for cold-boot router recovery.
+    sessions: parking_lot::Mutex<WorkerSessionTable>,
     /// Shared metrics handle, also wired into lazily created lower-tier
     /// indexers so HostPinned/Disk/External traffic is counted too.
     metrics: Arc<KvIndexerMetrics>,
@@ -308,11 +380,32 @@ impl LocalKvIndexer {
             // Only dumps read a worker's own checkpoints.
             group_residency: Arc::new(KvCacheGroupResidency::for_dumps()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
+            sessions: parking_lot::Mutex::new(WorkerSessionTable::default()),
             #[cfg(test)]
             dump_build_count: AtomicUsize::new(0),
             #[cfg(test)]
             dump_build_delay: Mutex::new(None),
         }
+    }
+
+    /// Record a session-affinity binding served by this worker for cold-boot
+    /// router recovery.
+    pub fn record_session_affinity(
+        &self,
+        session_id: String,
+        dp_rank: Option<DpRank>,
+        sequence: u64,
+        writer_id: u64,
+    ) {
+        self.sessions
+            .lock()
+            .record(session_id, dp_rank, sequence, writer_id);
+    }
+
+    /// Snapshot session-affinity bindings currently recorded on this worker,
+    /// with relative `idle_ms` computed on the worker's monotonic clock.
+    pub fn session_affinity_snapshot(&self) -> Vec<WorkerSessionAffinityEntry> {
+        self.sessions.lock().snapshot()
     }
 
     /// See [`KvCacheGroupResidency::declare_layout`].

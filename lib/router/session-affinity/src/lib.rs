@@ -297,6 +297,16 @@ impl Hold {
         }
     }
 
+    /// Returns `(session_id, version)` to stamp onto the outbound worker request
+    /// before dispatch, reserving a version once for initializing holds so the
+    /// worker records the same version that `commit` publishes.
+    pub fn stamp_version(&mut self) -> Option<(&str, AffinityVersion)> {
+        match self {
+            Self::Bound { lease, .. } => Some((lease.session_id(), lease.version)),
+            Self::Initialize(init) => init.stamp_version(),
+        }
+    }
+
     pub fn invalidate(self) {
         if let Self::Bound { mut lease, .. } = self {
             lease.invalidate();
@@ -551,6 +561,7 @@ impl SessionAffinity {
                         revision,
                         notify,
                         requested_target,
+                        reserved_version: None,
                         active: true,
                     },
                 )))
@@ -588,6 +599,7 @@ impl SessionAffinity {
                             revision,
                             notify,
                             requested_target,
+                            reserved_version: None,
                             active: true,
                         },
                     )))
@@ -755,6 +767,21 @@ impl SessionAffinity {
         self.inner.apply_replica_update(session_id, target, version)
     }
 
+    /// Apply a session binding recovered from a worker's local indexer,
+    /// discounting `idle_ms` (measured on the worker's monotonic clock) from
+    /// this table's configured TTL. Entries already idle for `>= ttl` advance
+    /// the local sequence and are skipped.
+    pub fn apply_recovered_binding(
+        &self,
+        session_id: String,
+        target: AffinityTarget,
+        version: AffinityVersion,
+        idle_ms: u64,
+    ) -> ReplicaApplyOutcome {
+        self.inner
+            .apply_recovered_binding(session_id, target, version, idle_ms)
+    }
+
     fn validate_session_id(&self, session_id: &str) -> Result<(), AffinityError> {
         if session_id.len() > self.inner.max_session_id_bytes {
             return Err(AffinityError::InvalidArgument(format!(
@@ -875,11 +902,39 @@ impl Inner {
             .fetch_max(sequence.saturating_add(1), Ordering::Relaxed);
     }
 
+    fn apply_recovered_binding(
+        &self,
+        session_id: String,
+        target: AffinityTarget,
+        version: AffinityVersion,
+        idle_ms: u64,
+    ) -> ReplicaApplyOutcome {
+        if session_id.len() > self.max_session_id_bytes {
+            return ReplicaApplyOutcome::RejectedSessionId;
+        }
+        self.observe_replica_sequence(version.sequence);
+        let remaining = self.ttl.saturating_sub(Duration::from_millis(idle_ms));
+        if remaining.is_zero() {
+            return ReplicaApplyOutcome::IgnoredConflict;
+        }
+        self.apply_replica_update_with_ttl(session_id, target, version, remaining)
+    }
+
     fn apply_replica_update(
         &self,
         session_id: String,
         target: AffinityTarget,
         version: AffinityVersion,
+    ) -> ReplicaApplyOutcome {
+        self.apply_replica_update_with_ttl(session_id, target, version, self.ttl)
+    }
+
+    fn apply_replica_update_with_ttl(
+        &self,
+        session_id: String,
+        target: AffinityTarget,
+        version: AffinityVersion,
+        ttl: Duration,
     ) -> ReplicaApplyOutcome {
         if session_id.len() > self.max_session_id_bytes {
             return ReplicaApplyOutcome::RejectedSessionId;
@@ -899,7 +954,7 @@ impl Inner {
                     revision,
                     version,
                     active_leases: 0,
-                    idle_deadline: now + self.ttl,
+                    idle_deadline: now + ttl,
                 });
                 ReplicaApplyOutcome::Inserted
             }
@@ -916,7 +971,7 @@ impl Inner {
                         revision,
                         version,
                         active_leases: 0,
-                        idle_deadline: now + self.ttl,
+                        idle_deadline: now + ttl,
                     };
                     ReplicaApplyOutcome::ReplacedExpired
                 }
@@ -927,7 +982,7 @@ impl Inner {
                     ..
                 } if *existing == target && version >= *existing_version => {
                     *existing_version = version;
-                    *idle_deadline = now + self.ttl;
+                    *idle_deadline = (*idle_deadline).max(now + ttl);
                     ReplicaApplyOutcome::Refreshed
                 }
                 AffinityEntry::Bound {
@@ -938,7 +993,7 @@ impl Inner {
                 } if version > *existing_version => {
                     *existing = target;
                     *existing_version = version;
-                    *idle_deadline = now + self.ttl;
+                    *idle_deadline = now + ttl;
                     ReplicaApplyOutcome::ReplacedNewer
                 }
                 AffinityEntry::Bound { .. } => ReplicaApplyOutcome::IgnoredConflict,
@@ -956,10 +1011,23 @@ pub struct AffinityInitialization {
     revision: u64,
     notify: Arc<Notify>,
     requested_target: Option<AffinityTarget>,
+    reserved_version: Option<AffinityVersion>,
     active: bool,
 }
 
 impl AffinityInitialization {
+    fn stamp_version(&mut self) -> Option<(&str, AffinityVersion)> {
+        let version = match self.reserved_version {
+            Some(v) => v,
+            None => {
+                let inner = self.coordinator.upgrade()?;
+                let v = inner.next_version();
+                self.reserved_version = Some(v);
+                v
+            }
+        };
+        Some((&self.session_id, version))
+    }
     /// Bind the session to the worker the request was dispatched to.
     pub fn commit(mut self, target: AffinityTarget) -> Result<AffinityLease, AffinityError> {
         validate_bound_target(&self.session_id, target, self.requested_target)?;
@@ -1009,7 +1077,9 @@ impl AffinityInitialization {
                 "session affinity initialization changed".to_string(),
             ));
         }
-        let version = inner.next_version();
+        let version = self
+            .reserved_version
+            .unwrap_or_else(|| inner.next_version());
         *entry = AffinityEntry::Bound {
             target,
             revision: self.revision,
@@ -1765,5 +1835,63 @@ mod tests {
                 Some(AffinityTarget::new(2, Some(0)))
             );
         }
+    }
+
+    #[test]
+    fn apply_recovered_binding_discounts_idle_ms_and_resolves_soft_rebind_by_version() {
+        let start = Instant::now();
+        let t = SessionAffinity::with_manual_clock(SessionAffinityConfig::new(TTL), start)
+            .expect("manual table");
+
+        // Recovered binding idle for 4s out of 10s TTL gets 6s remaining.
+        assert_eq!(
+            t.apply_recovered_binding(
+                "s1".to_string(),
+                AffinityTarget::new(1, Some(0)),
+                AffinityVersion {
+                    sequence: 10,
+                    writer_id: 1,
+                },
+                4_000,
+            ),
+            ReplicaApplyOutcome::Inserted
+        );
+        // Newer Soft-rebind on worker 2 (seq 20 > 10) wins regardless of query order.
+        assert_eq!(
+            t.apply_recovered_binding(
+                "s1".to_string(),
+                AffinityTarget::new(2, Some(0)),
+                AffinityVersion {
+                    sequence: 20,
+                    writer_id: 1,
+                },
+                3_000,
+            ),
+            ReplicaApplyOutcome::ReplacedNewer
+        );
+        assert_eq!(
+            t.query_target("s1", None).unwrap(),
+            Some(AffinityTarget::new(2, Some(0)))
+        );
+
+        // Already-expired entry (idle_ms >= ttl) is skipped but still advances clock.
+        assert_eq!(
+            t.apply_recovered_binding(
+                "expired".to_string(),
+                AffinityTarget::new(3, Some(0)),
+                AffinityVersion {
+                    sequence: 500,
+                    writer_id: 2,
+                },
+                10_000,
+            ),
+            ReplicaApplyOutcome::IgnoredConflict
+        );
+        assert_eq!(t.query_target("expired", None).unwrap(), None);
+        assert!(t.peek_sequence() > 500);
+
+        // Advance 7s: s1 (7s remaining after 3s idle) expires cleanly.
+        t.advance_clock(start + Duration::from_secs(7)).unwrap();
+        assert_eq!(t.query_target("s1", None).unwrap(), None);
     }
 }

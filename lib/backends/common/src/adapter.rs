@@ -146,6 +146,10 @@ pub(crate) struct EngineAdapter {
     engine: Arc<dyn LLMEngine>,
     mode: DisaggregationMode,
     first_token_source: Option<FirstTokenSource>,
+    local_indexers: std::collections::HashMap<
+        dynamo_router_protocol::worker::DpRank,
+        Arc<dynamo_kv_indexer::host::LocalKvIndexer>,
+    >,
     engine_cleanup: CancellationToken,
 }
 
@@ -155,12 +159,24 @@ impl EngineAdapter {
             engine,
             mode,
             first_token_source: None,
+            local_indexers: std::collections::HashMap::new(),
             engine_cleanup: CancellationToken::new(),
         }
     }
 
     pub(crate) fn with_first_token_source(mut self, source: FirstTokenSource) -> Self {
         self.first_token_source = Some(source);
+        self
+    }
+
+    pub(crate) fn with_local_indexers(
+        mut self,
+        indexers: std::collections::HashMap<
+            dynamo_router_protocol::worker::DpRank,
+            Arc<dynamo_kv_indexer::host::LocalKvIndexer>,
+        >,
+    ) -> Self {
+        self.local_indexers = indexers;
         self
     }
 
@@ -360,6 +376,25 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         };
 
         let dp_rank = request.routing.as_ref().and_then(|routing| routing.dp_rank);
+        if let Some(stamp) = request
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.session_affinity.as_ref())
+        {
+            let target_rank = dp_rank.unwrap_or(0);
+            if let Some(indexer) = self
+                .local_indexers
+                .get(&target_rank)
+                .or_else(|| self.local_indexers.values().next())
+            {
+                indexer.record_session_affinity(
+                    stamp.session_id.clone(),
+                    dp_rank,
+                    stamp.sequence,
+                    stamp.writer_id,
+                );
+            }
+        }
         let first_token = FirstTokenNotifier::for_request(
             ft_tx.clone(),
             self.first_token_source.as_ref(),
