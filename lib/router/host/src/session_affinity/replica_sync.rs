@@ -70,13 +70,21 @@ impl ReplicaSyncRuntime {
                             worker_id,
                             entry.dp_rank,
                         );
-                        table.apply_recovered_binding(
+                        let outcome = table.apply_recovered_binding(
                             entry.session_id,
                             target,
                             version,
                             entry.idle_ms,
                         );
-                        applied += 1;
+                        if matches!(
+                            outcome,
+                            dynamo_session_affinity::host::ReplicaApplyOutcome::Inserted
+                                | dynamo_session_affinity::host::ReplicaApplyOutcome::ReplacedExpired
+                                | dynamo_session_affinity::host::ReplicaApplyOutcome::ReplacedNewer
+                                | dynamo_session_affinity::host::ReplicaApplyOutcome::Refreshed
+                        ) {
+                            applied += 1;
+                        }
                     }
                     if applied > 0 {
                         tracing::info!(
