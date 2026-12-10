@@ -827,6 +827,8 @@ pub struct KvRouter {
     teardown_task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
     /// Optional session-aware logical prefix index.
     session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
+    /// Replica bus attached to [`RequestClassifierContext`] when router replica sync is enabled.
+    classifier_replica_bus: Option<Arc<dynamo_state_sync::replica_bus::EventPlaneSubjectBus>>,
 }
 
 fn resolve_tracking_model_name(
@@ -1153,6 +1155,27 @@ impl KvRouter {
             );
         }
 
+        let classifier_replica_bus = if kv_router_config.router_replica_sync {
+            match dynamo_state_sync::replica_bus::EventPlaneSubjectBus::start_default(
+                endpoint.clone(),
+                "router_classifier_replica_sync",
+                1_024,
+            )
+            .await
+            {
+                Ok(bus) => Some(Arc::new(bus)),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "failed to start classifier replica bus; request classifiers will run local-only"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Inbound lifecycle events start only now that their consumer can
         // release bookings.
         replica_ingress.start().await?;
@@ -1178,6 +1201,7 @@ impl KvRouter {
             shared_cache,
             teardown_task_guard: None,
             session_prefix_index,
+            classifier_replica_bus,
         })
     }
 
@@ -1204,7 +1228,7 @@ impl KvRouter {
     /// Cached per-rank capacity and registration state for this router's classifier.
     pub fn request_classifier_context(&self) -> RequestClassifierContext {
         let workers = self.workers_with_configs.clone();
-        RequestClassifierContext::new(self.block_size, move || {
+        let ctx = RequestClassifierContext::new(self.block_size, move || {
             workers
                 .borrow()
                 .iter()
@@ -1216,7 +1240,12 @@ impl KvRouter {
                     })
                 })
                 .collect()
-        })
+        });
+        match self.classifier_replica_bus.as_ref() {
+            Some(bus) => ctx.with_replica_bus(Arc::clone(bus)
+                as Arc<dyn dynamo_kv_router::plugins::experimental::state_sync::ReplicaBus>),
+            None => ctx,
+        }
     }
 
     pub(crate) fn begin_request_lifecycle(
