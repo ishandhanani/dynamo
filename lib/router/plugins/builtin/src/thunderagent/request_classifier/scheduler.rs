@@ -1182,7 +1182,7 @@ impl State {
 
     fn replace_program(&mut self, session_id: String, program: Program) {
         self.remove_program_inner(&session_id, false);
-        self.insert_program_inner(session_id, program, true);
+        self.insert_program(session_id, program);
     }
 
     /// Resumes paused programs into the room under the resume ceiling: the smallest first when
