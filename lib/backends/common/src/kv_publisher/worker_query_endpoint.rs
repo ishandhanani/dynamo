@@ -119,7 +119,7 @@ pub async fn start_worker_kv_query_endpoint_with_status(
     let ingress = Ingress::for_engine(engine)?;
 
     let route_worker_id = component.drt().connection_id();
-    let endpoint_name = format!("worker_kv_query_source_{publisher_id:x}");
+    let endpoint_name = dynamo_state_sync::indexer::worker_kv_query_endpoint_name(publisher_id);
     tracing::info!(
         "WorkerKvQuery endpoint starting for worker {worker_id} dp_rank {dp_rank} \
          routed by instance {route_worker_id} on endpoint '{endpoint_name}'"

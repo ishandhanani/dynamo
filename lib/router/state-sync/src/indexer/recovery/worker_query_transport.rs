@@ -155,6 +155,16 @@ impl WorkerQueryTransport for RuntimeWorkerQueryTransport {
     }
 }
 
+/// Name prefix of the endpoint a worker serves its local KV indexer queries on, one per KV
+/// event source. The worker builds the name with [`worker_kv_query_endpoint_name`], and
+/// [`recover_worker_session_affinity`] finds the endpoints by this prefix.
+pub const WORKER_KV_QUERY_ENDPOINT_PREFIX: &str = "worker_kv_query_source_";
+
+/// The name of the worker KV query endpoint of the event source `publisher_id`.
+pub fn worker_kv_query_endpoint_name(publisher_id: u64) -> String {
+    format!("{WORKER_KV_QUERY_ENDPOINT_PREFIX}{publisher_id:x}")
+}
+
 /// Query every discovered `worker_kv_query_source_*` endpoint on `component` for its
 /// recorded session-affinity snapshot, leaving out sessions idle for `max_idle` or longer.
 /// Older N-2 workers that do not understand
@@ -164,8 +174,6 @@ pub async fn recover_worker_session_affinity(
     max_idle: Duration,
     timeout: Duration,
 ) -> Result<Vec<(WorkerId, WorkerSessionAffinityEntry)>> {
-    const WORKER_KV_QUERY_ENDPOINT_PREFIX: &str = "worker_kv_query_source_";
-
     let transport = RuntimeWorkerQueryTransport::new(component).await?;
     let instances = component
         .drt()

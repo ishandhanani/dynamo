@@ -47,7 +47,10 @@ pub use recovery::{
     TargetFaultDisposition, start_target_subscriber,
 };
 pub(crate) use recovery::{KvEventSubscriptionHandle, start_subscriber};
-pub use recovery::{WorkerQueryClient, recover_worker_session_affinity};
+pub use recovery::{
+    WORKER_KV_QUERY_ENDPOINT_PREFIX, WorkerQueryClient, recover_worker_session_affinity,
+    worker_kv_query_endpoint_name,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedApproximatePrimaryPolicy {
