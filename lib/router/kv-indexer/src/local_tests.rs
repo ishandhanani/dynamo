@@ -425,17 +425,17 @@ mod local_indexer_tests {
             rows[0].idle
         };
 
-        table.begin("s", Some(0), 10, 1, ms(0));
+        let generation = table.begin("s", Some(0), 10, 1, ms(0)).generation;
         table.begin("s", Some(0), 10, 1, ms(0));
         // A request that has been streaming for 30 ms is not 30 ms idle.
         assert_eq!(idle(&table, ms(30)), Duration::ZERO);
-        table.end("s", ms(30));
+        table.end("s", generation, ms(30));
         assert_eq!(
             idle(&table, ms(35)),
             Duration::ZERO,
             "another request is still in flight"
         );
-        table.end("s", ms(40));
+        table.end("s", generation, ms(40));
         assert_eq!(idle(&table, ms(70)), Duration::from_millis(30));
 
         // A request stamped with an older version keeps the newer binding and still counts
@@ -446,15 +446,47 @@ mod local_indexer_tests {
             (row.sequence, row.dp_rank, row.idle),
             (10, Some(0), Duration::ZERO)
         );
-        table.end("s", ms(90));
+        table.end("s", generation, ms(90));
         assert_eq!(idle(&table, ms(95)), Duration::from_millis(5));
+    }
+
+    /// A session with a request in flight can be the least recently used and be evicted.
+    /// When it comes back it gets a new entry, and the end of the first request must not be
+    /// counted against the requests in flight on that one.
+    #[test]
+    fn worker_session_request_that_outlives_its_evicted_entry_does_not_end_the_next_one() {
+        let (mut table, ms) = session_table(2);
+        let idle_of_s = |table: &crate::local::WorkerSessionTable, at| {
+            let rows = table.snapshot(None, at);
+            rows.iter()
+                .find(|row| &*row.session_id == "s")
+                .map(|row| row.idle)
+        };
+
+        let first = table.begin("s", Some(0), 1, 1, ms(0)).generation;
+        for other in ["a", "b"] {
+            let generation = table.begin(other, Some(0), 1, 1, ms(1)).generation;
+            table.end(other, generation, ms(1));
+        }
+        assert_eq!(idle_of_s(&table, ms(2)), None, "`s` was evicted in flight");
+
+        let second = table.begin("s", Some(0), 2, 1, ms(3)).generation;
+        assert_ne!(first, second);
+        table.end("s", first, ms(10));
+        assert_eq!(
+            idle_of_s(&table, ms(50)),
+            Some(Duration::ZERO),
+            "the second request is still in flight"
+        );
+        table.end("s", second, ms(60));
+        assert_eq!(idle_of_s(&table, ms(100)), Some(Duration::from_millis(40)));
     }
 
     #[test]
     fn worker_session_snapshot_leaves_out_sessions_idle_past_the_limit() {
         let (mut table, ms) = session_table(8);
-        table.begin("idle", Some(0), 1, 1, ms(0));
-        table.end("idle", ms(0));
+        let generation = table.begin("idle", Some(0), 1, 1, ms(0)).generation;
+        table.end("idle", generation, ms(0));
         table.begin("busy", Some(0), 2, 1, ms(0));
 
         let sessions = |max_idle: Option<Duration>| {

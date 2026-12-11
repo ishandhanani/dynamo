@@ -271,7 +271,9 @@ struct StoredWorkerSession {
     dp_rank: Option<DpRank>,
     sequence: u64,
     writer_id: u64,
-    /// Requests of the session whose response stream is still open.
+    /// Tells this entry from an earlier one of the same session that was evicted.
+    generation: u64,
+    /// Requests counted on this entry whose response stream is still open.
     in_flight: u32,
     /// When the session's last request ended. Not read while one is in flight.
     idle_since: Instant,
@@ -279,9 +281,19 @@ struct StoredWorkerSession {
 
 /// The session-affinity bindings stamped on the requests this rank served, least recently
 /// used first. Every stamped request takes the lock around it when it starts and when it
-/// ends, so both are one hash lookup and neither scans the table.
+/// ends. For a session the rank already holds each is one hash lookup; a session new to the
+/// rank adds an insert and, in a full table, an eviction. Neither scans the table.
 pub(crate) struct WorkerSessionTable {
     entries: LruCache<Arc<str>, StoredWorkerSession>,
+    next_generation: u64,
+}
+
+/// What [`WorkerSessionTable::begin`] hands back for the request's hold.
+pub(crate) struct BegunSession {
+    /// The id as the table stores it.
+    pub(crate) session_id: Arc<str>,
+    /// The entry the request was counted on.
+    pub(crate) generation: u64,
 }
 
 /// One session as a snapshot reads it out of the table.
@@ -304,11 +316,12 @@ impl WorkerSessionTable {
     pub(crate) fn with_capacity(capacity: NonZeroUsize) -> Self {
         Self {
             entries: LruCache::new(capacity),
+            next_generation: 0,
         }
     }
 
-    /// Count one more in-flight request of `session_id` and return the id the table stores.
-    /// The binding itself changes only for an equal or newer version.
+    /// Count one more in-flight request of `session_id`. The binding itself changes only
+    /// for an equal or newer version.
     pub(crate) fn begin(
         &mut self,
         session_id: &str,
@@ -316,7 +329,7 @@ impl WorkerSessionTable {
         sequence: u64,
         writer_id: u64,
         now: Instant,
-    ) -> Arc<str> {
+    ) -> BegunSession {
         if let Some((stored_id, existing)) = self.entries.get_key_value_mut(session_id) {
             if (sequence, writer_id) >= (existing.sequence, existing.writer_id) {
                 existing.dp_rank = dp_rank;
@@ -324,28 +337,42 @@ impl WorkerSessionTable {
                 existing.writer_id = writer_id;
             }
             existing.in_flight += 1;
-            return Arc::clone(stored_id);
+            return BegunSession {
+                session_id: Arc::clone(stored_id),
+                generation: existing.generation,
+            };
         }
         // Only a session new to this rank pays for an owned id.
         let stored_id: Arc<str> = Arc::from(session_id);
+        let generation = self.next_generation;
+        self.next_generation += 1;
         self.entries.push(
             Arc::clone(&stored_id),
             StoredWorkerSession {
                 dp_rank,
                 sequence,
                 writer_id,
+                generation,
                 in_flight: 1,
                 idle_since: now,
             },
         );
-        stored_id
+        BegunSession {
+            session_id: stored_id,
+            generation,
+        }
     }
 
-    /// One request of `session_id` ended. Its idle time starts at `now` once none is in
-    /// flight. A session evicted while the request ran is not put back.
-    pub(crate) fn end(&mut self, session_id: &str, now: Instant) {
+    /// One request of `session_id` ended at `now`, which starts the session's idle time once
+    /// none is in flight. `generation` is the entry the request was counted on: a session
+    /// evicted while the request ran is not put back, and if it has a new entry by now, this
+    /// request is not one of the requests in flight on it.
+    pub(crate) fn end(&mut self, session_id: &str, generation: u64, now: Instant) {
         if let Some(entry) = self.entries.get_mut(session_id) {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if entry.generation == generation {
+                entry.in_flight -= 1;
+            }
+            // Also for a request of an earlier entry: a request of the session did end now.
             entry.idle_since = now;
         }
     }
@@ -388,12 +415,15 @@ impl WorkerSessionTable {
 pub struct WorkerSessionRequest {
     sessions: Arc<parking_lot::Mutex<WorkerSessionTable>>,
     session_id: Arc<str>,
+    generation: u64,
 }
 
 impl Drop for WorkerSessionRequest {
     fn drop(&mut self) {
         let now = Instant::now();
-        self.sessions.lock().end(&self.session_id, now);
+        self.sessions
+            .lock()
+            .end(&self.session_id, self.generation, now);
     }
 }
 
@@ -466,13 +496,14 @@ impl LocalKvIndexer {
         writer_id: u64,
     ) -> WorkerSessionRequest {
         let now = Instant::now();
-        let session_id = self
+        let begun = self
             .sessions
             .lock()
             .begin(session_id, dp_rank, sequence, writer_id, now);
         WorkerSessionRequest {
             sessions: Arc::clone(&self.sessions),
-            session_id,
+            session_id: begun.session_id,
+            generation: begun.generation,
         }
     }
 
