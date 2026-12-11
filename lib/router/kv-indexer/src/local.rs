@@ -294,6 +294,9 @@ pub(crate) struct BegunSession {
     pub(crate) session_id: Arc<str>,
     /// The entry the request was counted on.
     pub(crate) generation: u64,
+    /// The session a full table dropped to make room. Dropped by the caller once the lock
+    /// is released, so its id is not freed while other requests wait.
+    pub(crate) evicted: Option<Arc<str>>,
 }
 
 /// One session as a snapshot reads it out of the table.
@@ -340,13 +343,14 @@ impl WorkerSessionTable {
             return BegunSession {
                 session_id: Arc::clone(stored_id),
                 generation: existing.generation,
+                evicted: None,
             };
         }
         // Only a session new to this rank pays for an owned id.
         let stored_id: Arc<str> = Arc::from(session_id);
         let generation = self.next_generation;
         self.next_generation += 1;
-        self.entries.push(
+        let evicted = self.entries.push(
             Arc::clone(&stored_id),
             StoredWorkerSession {
                 dp_rank,
@@ -360,6 +364,7 @@ impl WorkerSessionTable {
         BegunSession {
             session_id: stored_id,
             generation,
+            evicted: evicted.map(|(session_id, _)| session_id),
         }
     }
 
@@ -496,14 +501,19 @@ impl LocalKvIndexer {
         writer_id: u64,
     ) -> WorkerSessionRequest {
         let now = Instant::now();
-        let begun = self
+        // The lock is released at the end of this statement, before `evicted` is dropped.
+        let BegunSession {
+            session_id,
+            generation,
+            evicted: _evicted,
+        } = self
             .sessions
             .lock()
             .begin(session_id, dp_rank, sequence, writer_id, now);
         WorkerSessionRequest {
             sessions: Arc::clone(&self.sessions),
-            session_id: begun.session_id,
-            generation: begun.generation,
+            session_id,
+            generation,
         }
     }
 

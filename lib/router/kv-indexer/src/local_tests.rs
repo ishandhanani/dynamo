@@ -450,6 +450,30 @@ mod local_indexer_tests {
         assert_eq!(idle(&table, ms(95)), Duration::from_millis(5));
     }
 
+    /// A full table drops the least recently used session and hands its id back, so that
+    /// the caller frees it after releasing the lock.
+    #[test]
+    fn worker_session_table_hands_back_the_session_it_evicts() {
+        let (mut table, ms) = session_table(2);
+        for (at, session) in [(0, "a"), (1, "b")] {
+            let begun = table.begin(session, Some(0), 1, 1, ms(at));
+            assert!(begun.evicted.is_none());
+            table.end(session, begun.generation, ms(at));
+        }
+        // A request for `a` leaves `b` as the least recently used.
+        assert!(table.begin("a", Some(0), 1, 1, ms(2)).evicted.is_none());
+        let begun = table.begin("c", Some(0), 1, 1, ms(3));
+        assert_eq!(begun.evicted.as_deref(), Some("b"));
+
+        let mut held: Vec<String> = table
+            .snapshot(None, ms(4))
+            .into_iter()
+            .map(|row| row.session_id.to_string())
+            .collect();
+        held.sort();
+        assert_eq!(held, ["a", "c"]);
+    }
+
     /// A session with a request in flight can be the least recently used and be evicted.
     /// When it comes back it gets a new entry, and the end of the first request must not be
     /// counted against the requests in flight on that one.
