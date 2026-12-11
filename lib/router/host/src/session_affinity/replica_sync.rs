@@ -1,17 +1,44 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
-use dynamo_runtime::component::Client;
-use dynamo_session_affinity::host::{SessionAffinity, SessionAffinityReplicaHandle};
+use dynamo_kv_indexer::host::WorkerSessionAffinityEntry;
+use dynamo_router_protocol::worker::WorkerId;
+use dynamo_runtime::component::{Client, Instance};
+use dynamo_session_affinity::host::{
+    AffinityTarget, AffinityVersion, ReplicaApplyOutcome, SessionAffinity,
+    SessionAffinityReplicaHandle, WeakSessionAffinity,
+};
+use dynamo_state_sync::indexer::recover_worker_session_affinity;
 use dynamo_state_sync::replica_bus::EventPlaneSubjectBus;
+use futures::StreamExt;
+use tokio::{sync::watch, task::JoinHandle};
 
 pub(super) const SESSION_AFFINITY_SUBJECT: &str = "session_affinity_events";
 const DIRECT_ZMQ_RCVHWM: i32 = 1_024;
 
+/// How long one worker may take to answer the session snapshot query at boot. A worker
+/// answers in milliseconds; one older than the query never answers, so this is what each
+/// such worker costs, all of them at once.
+const WORKER_SESSION_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound on the whole boot recovery, which `ReplicaSyncRuntime::start` waits for: one
+/// round of unanswered queries plus a second for the workers queued behind them.
+const WORKER_SESSION_RECOVERY_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How long the answer of a worker the client has not discovered yet is kept for.
+const LATE_WORKER_GRACE: Duration = Duration::from_secs(5);
+
+/// Recovered bindings applied between yields to the executor.
+const RECOVERY_APPLY_CHUNK: usize = 4_096;
+
 pub(super) struct ReplicaSyncRuntime {
     bus: EventPlaneSubjectBus,
     handle: SessionAffinityReplicaHandle,
+    /// Applies the snapshots of workers the client had not discovered when they answered.
+    late_recovery: Option<JoinHandle<()>>,
 }
 
 impl ReplicaSyncRuntime {
@@ -38,78 +65,171 @@ impl ReplicaSyncRuntime {
             anyhow::bail!("session affinity table already has a replica sink installed");
         };
 
-        let recovered_table = table.downgrade();
-        let component = client.endpoint.component().clone();
-        let accept_instances = client.instance_source.as_ref().clone();
-        let ttl = table.ttl();
-        tokio::spawn(async move {
-            match dynamo_state_sync::indexer::recover_worker_session_affinity(
-                &component,
-                ttl,
-                std::time::Duration::from_secs(2),
-            )
-            .await
-            {
-                Ok(entries) => {
-                    let Some(table) = recovered_table.upgrade() else {
-                        return;
-                    };
-                    let mut applied = 0usize;
-                    for (worker_id, entry) in entries {
-                        let known = accept_instances
-                            .borrow()
-                            .iter()
-                            .any(|instance| instance.id() == worker_id);
-                        let version = dynamo_session_affinity::host::AffinityVersion {
-                            sequence: entry.sequence,
-                            writer_id: entry.writer_id,
-                        };
-                        if !known {
-                            table.observe_replica_sequence(version.sequence);
-                            continue;
-                        }
-                        let target = dynamo_session_affinity::host::AffinityTarget::new(
-                            worker_id,
-                            entry.dp_rank,
-                        );
-                        let outcome = table.apply_recovered_binding(
-                            entry.session_id,
-                            target,
-                            version,
-                            entry.idle_ms,
-                        );
-                        if matches!(
-                            outcome,
-                            dynamo_session_affinity::host::ReplicaApplyOutcome::Inserted
-                                | dynamo_session_affinity::host::ReplicaApplyOutcome::ReplacedExpired
-                                | dynamo_session_affinity::host::ReplicaApplyOutcome::ReplacedNewer
-                                | dynamo_session_affinity::host::ReplicaApplyOutcome::Refreshed
-                        ) {
-                            applied += 1;
-                        }
-                    }
-                    if applied > 0 {
-                        tracing::info!(
-                            recovered_sessions = applied,
-                            "recovered session-affinity bindings from workers"
-                        );
-                    }
+        // Built before the recovery below, so a `start` that is dropped while it waits
+        // still shuts the bus down.
+        let mut runtime = Self {
+            bus,
+            handle,
+            late_recovery: None,
+        };
+        // After the bus is attached, so a binding a peer publishes meanwhile is applied, and
+        // before `start` returns, so no request is routed while the table is still empty: a
+        // request for a live session that arrived first would bind it to whatever worker
+        // selection picked, with a newer version, and move the session on every peer.
+        let mut instances = client.instance_source.as_ref().clone();
+        let undiscovered = recover_bindings_from_workers(&client, table, &mut instances).await;
+        if !undiscovered.is_empty() {
+            runtime.late_recovery = Some(tokio::spawn(apply_when_discovered(
+                table.downgrade(),
+                instances,
+                undiscovered,
+            )));
+        }
+        Ok(runtime)
+    }
+}
+
+/// One worker's answer to the session snapshot query.
+type WorkerSessions = (WorkerId, Vec<WorkerSessionAffinityEntry>);
+
+/// Fill `table` with the session bindings the workers recorded, as each worker answers.
+/// Best effort: a worker that does not answer in time is left out, and the whole recovery
+/// stops at [`WORKER_SESSION_RECOVERY_DEADLINE`]. Returns the answers of workers that are
+/// not in `instances`, which only routes to workers it holds.
+async fn recover_bindings_from_workers(
+    client: &Client,
+    table: &SessionAffinity,
+    instances: &mut watch::Receiver<Vec<Instance>>,
+) -> Vec<WorkerSessions> {
+    let mut applied = 0usize;
+    let mut undiscovered = Vec::new();
+    let recovery = async {
+        let replies = recover_worker_session_affinity(
+            client.endpoint.component(),
+            table.ttl(),
+            WORKER_SESSION_QUERY_TIMEOUT,
+        )
+        .await?;
+        let mut replies = std::pin::pin!(replies);
+        while let Some((worker_id, sessions)) = replies.next().await {
+            if is_discovered(instances, worker_id) {
+                applied += apply_worker_sessions(table, worker_id, sessions).await;
+            } else {
+                // Its bindings may never be applied, but its versions still order this
+                // table's next one.
+                if let Some(newest) = sessions.iter().map(|entry| entry.sequence).max() {
+                    table.observe_replica_sequence(newest);
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        "worker session-affinity boot recovery skipped"
+                undiscovered.push((worker_id, sessions));
+            }
+        }
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(WORKER_SESSION_RECOVERY_DEADLINE, recovery).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "session-affinity recovery from workers failed");
+        }
+        Err(_) => {
+            tracing::warn!(
+                deadline_secs = WORKER_SESSION_RECOVERY_DEADLINE.as_secs(),
+                "session-affinity recovery from workers stopped at its deadline; \
+                 workers that had not answered are left out"
+            );
+        }
+    }
+    if applied > 0 {
+        tracing::info!(
+            recovered_sessions = applied,
+            "recovered session-affinity bindings from workers"
+        );
+    }
+    undiscovered
+}
+
+/// The snapshot query lists discovery itself, so at boot a worker can answer before the
+/// client's instance watch, which fills one discovery event at a time, holds it. Apply such
+/// an answer when its worker shows up, and give up after [`LATE_WORKER_GRACE`]: a worker
+/// this client never routes to, such as one of another worker set on the same component,
+/// never does.
+async fn apply_when_discovered(
+    table: WeakSessionAffinity,
+    mut instances: watch::Receiver<Vec<Instance>>,
+    mut undiscovered: Vec<WorkerSessions>,
+) {
+    let apply = async {
+        loop {
+            let (discovered, rest): (Vec<_>, Vec<_>) = undiscovered
+                .into_iter()
+                .partition(|(worker_id, _)| is_discovered(&mut instances, *worker_id));
+            undiscovered = rest;
+            if !discovered.is_empty() {
+                let Some(table) = table.upgrade() else {
+                    return;
+                };
+                let mut applied = 0;
+                for (worker_id, sessions) in discovered {
+                    applied += apply_worker_sessions(&table, worker_id, sessions).await;
+                }
+                if applied > 0 {
+                    tracing::info!(
+                        recovered_sessions = applied,
+                        "recovered session-affinity bindings from late-discovered workers"
                     );
                 }
             }
-        });
+            if undiscovered.is_empty() || instances.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(LATE_WORKER_GRACE, apply).await;
+}
 
-        Ok(Self { bus, handle })
+fn is_discovered(instances: &mut watch::Receiver<Vec<Instance>>, worker_id: WorkerId) -> bool {
+    instances
+        .borrow_and_update()
+        .iter()
+        .any(|instance| instance.id() == worker_id)
+}
+
+/// Apply one worker's snapshot and return how many bindings it changed. A snapshot can hold
+/// a full worker table, so the executor gets the thread back between chunks.
+async fn apply_worker_sessions(
+    table: &SessionAffinity,
+    worker_id: WorkerId,
+    sessions: Vec<WorkerSessionAffinityEntry>,
+) -> usize {
+    let mut applied = 0;
+    for (index, entry) in sessions.into_iter().enumerate() {
+        if index != 0 && index % RECOVERY_APPLY_CHUNK == 0 {
+            tokio::task::yield_now().await;
+        }
+        let outcome = table.apply_recovered_binding(
+            entry.session_id,
+            AffinityTarget::new(worker_id, entry.dp_rank),
+            AffinityVersion {
+                sequence: entry.sequence,
+                writer_id: entry.writer_id,
+            },
+            entry.idle_ms,
+        );
+        applied += usize::from(matches!(
+            outcome,
+            ReplicaApplyOutcome::Inserted
+                | ReplicaApplyOutcome::ReplacedExpired
+                | ReplicaApplyOutcome::ReplacedNewer
+                | ReplicaApplyOutcome::Refreshed
+        ));
     }
+    applied
 }
 
 impl Drop for ReplicaSyncRuntime {
     fn drop(&mut self) {
+        if let Some(late_recovery) = &self.late_recovery {
+            late_recovery.abort();
+        }
         self.handle.shutdown_now();
         self.bus.shutdown_now();
     }
@@ -120,6 +240,13 @@ mod tests {
     use super::*;
     use crate::session_affinity::{AffinityCoordinator, AffinityTarget as CoordinatorTarget};
     use dynamo_frontend_protocols::nvext::SessionAffinityId;
+    use dynamo_kv_indexer::host::{
+        LocalKvIndexer, WorkerKvQueryKind, WorkerKvQueryRequest, WorkerKvQueryResponse,
+    };
+    use dynamo_runtime::pipeline::{
+        AsyncEngine, AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn, async_trait,
+        network::Ingress,
+    };
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         component::TransportType,
@@ -127,6 +254,8 @@ mod tests {
         distributed::DistributedConfig,
     };
     use dynamo_session_affinity::host::{AffinityTarget, Hold};
+    use dynamo_state_sync::indexer::WorkerKvQueryReply;
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[tokio::test]
@@ -299,6 +428,337 @@ mod tests {
         drop(coord_a);
         drop(coord_b);
         wait_for_registration_count(&drt, &query, 0).await;
+    }
+
+    /// What a worker's query endpoint does with a session snapshot query: answer from the
+    /// sessions its local indexer recorded.
+    struct RecordingWorker {
+        worker_id: u64,
+        indexer: Arc<LocalKvIndexer>,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, anyhow::Error>
+        for RecordingWorker
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<WorkerKvQueryRequest>,
+        ) -> anyhow::Result<ManyOut<WorkerKvQueryReply>> {
+            let (request, context) = request.into_parts();
+            let WorkerKvQueryKind::SessionSnapshot { max_idle_ms } = request.kind else {
+                anyhow::bail!("only session snapshot queries are expected");
+            };
+            let reply = WorkerKvQueryReply(WorkerKvQueryResponse::SessionSnapshot {
+                worker_id: self.worker_id,
+                sessions: self
+                    .indexer
+                    .session_affinity_snapshot(max_idle_ms.map(Duration::from_millis)),
+            });
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter([reply])),
+                context.context(),
+            ))
+        }
+    }
+
+    /// A worker older than the session snapshot query: it cannot decode the request, so it
+    /// never opens a response stream.
+    struct SilentWorker;
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, anyhow::Error>
+        for SilentWorker
+    {
+        async fn generate(
+            &self,
+            _request: SingleIn<WorkerKvQueryRequest>,
+        ) -> anyhow::Result<ManyOut<WorkerKvQueryReply>> {
+            std::future::pending().await
+        }
+    }
+
+    /// Workers that never answer cost one timeout together, not one each, and do not hold
+    /// back the reply of a worker that does answer. Only worker KV query endpoints are
+    /// asked: the component's other endpoints serve requests, not snapshots.
+    #[tokio::test]
+    async fn snapshot_queries_run_concurrently_past_workers_that_never_answer() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let component = drt
+            .namespace(format!("session-affinity-silent-{}", uuid::Uuid::new_v4()))
+            .unwrap()
+            .component("workers")
+            .unwrap();
+        let indexer = Arc::new(LocalKvIndexer::new(
+            tokio_util::sync::CancellationToken::new(),
+            16,
+            Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
+            4,
+        ));
+        let _in_flight = indexer.begin_session_request("s", Some(0), 7, 1);
+
+        let mut endpoints = Vec::new();
+        for publisher_id in 1..=3 {
+            endpoints.push(
+                component
+                    .endpoint(dynamo_state_sync::indexer::worker_kv_query_endpoint_name(
+                        publisher_id,
+                    ))
+                    .endpoint_builder()
+                    .handler(Ingress::for_engine(Arc::new(SilentWorker)).unwrap())
+                    .start_with_registration()
+                    .await
+                    .unwrap(),
+            );
+        }
+        endpoints.push(
+            component
+                .endpoint(dynamo_state_sync::indexer::worker_kv_query_endpoint_name(4))
+                .endpoint_builder()
+                .handler(
+                    Ingress::for_engine(Arc::new(RecordingWorker {
+                        worker_id: 42,
+                        indexer,
+                    }))
+                    .unwrap(),
+                )
+                .start_with_registration()
+                .await
+                .unwrap(),
+        );
+        // An endpoint that is not a worker KV query endpoint is not queried. This one would
+        // answer with a session of its own, which must not come back.
+        let other_endpoint = Arc::new(LocalKvIndexer::new(
+            tokio_util::sync::CancellationToken::new(),
+            16,
+            Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
+            4,
+        ));
+        let _other_in_flight = other_endpoint.begin_session_request("not-queried", Some(0), 9, 1);
+        endpoints.push(
+            component
+                .endpoint("generate")
+                .endpoint_builder()
+                .handler(
+                    Ingress::for_engine(Arc::new(RecordingWorker {
+                        worker_id: 99,
+                        indexer: other_endpoint,
+                    }))
+                    .unwrap(),
+                )
+                .start_with_registration()
+                .await
+                .unwrap(),
+        );
+
+        let timeout = Duration::from_secs(1);
+        let started = std::time::Instant::now();
+        let replies = recover_worker_session_affinity(&component, Duration::from_secs(60), timeout)
+            .await
+            .unwrap();
+        let replies: Vec<_> = replies.collect().await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let (worker_id, sessions) = &replies[0];
+        assert_eq!(*worker_id, 42);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            (sessions[0].session_id.as_str(), sessions[0].sequence),
+            ("s", 7)
+        );
+        // One at a time, the three silent workers alone would take three timeouts.
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        assert!(elapsed < timeout * 5 / 2, "{elapsed:?}");
+    }
+
+    /// One worker with a served snapshot endpoint, and a session `live` the first router
+    /// bound to it: the worker recorded the stamp that router dispatched, and the request is
+    /// still in flight.
+    struct RecordedSession {
+        drt: DistributedRuntime,
+        endpoint: dynamo_runtime::component::Endpoint,
+        client: Client,
+        worker_id: u64,
+        indexer: Arc<LocalKvIndexer>,
+        stamped: AffinityVersion,
+        _in_flight: dynamo_kv_indexer::host::WorkerSessionRequest,
+        _query_endpoint: dynamo_runtime::component::StartedEndpoint,
+    }
+
+    const RECOVERY_TTL: Duration = Duration::from_secs(1);
+
+    impl RecordedSession {
+        async fn new() -> Self {
+            let runtime = Runtime::from_current().unwrap();
+            let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                .await
+                .unwrap();
+            let component = drt
+                .namespace(format!(
+                    "session-affinity-recovery-{}",
+                    uuid::Uuid::new_v4()
+                ))
+                .unwrap()
+                .component("workers")
+                .unwrap();
+            let endpoint = component.endpoint("generate");
+            let client = endpoint.client().await.unwrap();
+            let worker_id = drt.discovery().instance_id();
+            let indexer = Arc::new(LocalKvIndexer::new(
+                tokio_util::sync::CancellationToken::new(),
+                16,
+                Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
+                4,
+            ));
+
+            let first = AffinityCoordinator::new(
+                RECOVERY_TTL,
+                crate::session_affinity::SessionAffinityMode::Hard,
+            )
+            .unwrap();
+            let mut hold = first
+                .acquire(&SessionAffinityId::new("live"), None)
+                .await
+                .unwrap();
+            let (session_id, stamped) = hold
+                .stamp_version(AffinityTarget::new(worker_id, Some(0)))
+                .unwrap();
+            let in_flight = indexer.begin_session_request(
+                session_id,
+                Some(0),
+                stamped.sequence,
+                stamped.writer_id,
+            );
+            drop(
+                first
+                    .commit(hold, CoordinatorTarget::new(worker_id, Some(0)))
+                    .unwrap(),
+            );
+
+            let query_endpoint = component
+                .endpoint(dynamo_state_sync::indexer::worker_kv_query_endpoint_name(1))
+                .endpoint_builder()
+                .handler(
+                    Ingress::for_engine(Arc::new(RecordingWorker {
+                        worker_id,
+                        indexer: indexer.clone(),
+                    }))
+                    .unwrap(),
+                )
+                .start_with_registration()
+                .await
+                .unwrap();
+            Self {
+                drt,
+                endpoint,
+                client,
+                worker_id,
+                indexer,
+                stamped,
+                _in_flight: in_flight,
+                _query_endpoint: query_endpoint,
+            }
+        }
+
+        fn target(&self) -> CoordinatorTarget {
+            CoordinatorTarget::new(self.worker_id, Some(0))
+        }
+
+        /// Register the worker's `generate` instance, which is what the client discovers.
+        async fn register_worker(&self) {
+            self.drt
+                .discovery()
+                .register(DiscoverySpec::Endpoint {
+                    namespace: self.endpoint.component().namespace().name(),
+                    component: self.endpoint.component().name().to_string(),
+                    endpoint: self.endpoint.name().to_string(),
+                    transport: TransportType::Tcp("tcp://127.0.0.1:1".to_string()),
+                    device_type: None,
+                    request_plane_codec: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn boot(&self) -> AffinityCoordinator {
+            let booted = AffinityCoordinator::new(
+                RECOVERY_TTL,
+                crate::session_affinity::SessionAffinityMode::Hard,
+            )
+            .unwrap();
+            booted
+                .enable_replica_sync(self.client.clone())
+                .await
+                .unwrap();
+            booted
+        }
+    }
+
+    /// A router that boots after a session was bound recovers the binding from the worker
+    /// that served it, with the target and the version the first router stamped, before
+    /// `enable_replica_sync` returns. A session idle for the whole TTL is not recovered.
+    #[tokio::test]
+    async fn booting_coordinator_recovers_bindings_recorded_by_workers() {
+        let recorded = RecordedSession::new().await;
+        drop(
+            recorded
+                .indexer
+                .begin_session_request("idle", Some(0), 1, 1),
+        );
+        tokio::time::sleep(RECOVERY_TTL).await;
+        recorded.register_worker().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut instances = recorded.client.instance_source.as_ref().clone();
+            while instances.borrow_and_update().is_empty() {
+                instances.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("worker instance should appear in client discovery");
+
+        let booted = recorded.boot().await;
+        // No waiting here: the recovery ran inside `enable_replica_sync`.
+        let live = SessionAffinityId::new("live");
+        assert_eq!(
+            booted.query_target(&live, None).unwrap(),
+            Some(recorded.target())
+        );
+        assert_eq!(
+            booted
+                .query_target(&SessionAffinityId::new("idle"), None)
+                .unwrap(),
+            None
+        );
+        // The recovered binding carries the stamped version: the next request reuses it.
+        let mut hold = booted.acquire(&live, None).await.unwrap();
+        assert_eq!(
+            hold.stamp_version(AffinityTarget::new(recorded.worker_id, Some(0)))
+                .map(|(_, version)| version),
+            Some(recorded.stamped)
+        );
+    }
+
+    /// At boot a worker can answer the snapshot query before the client has discovered it.
+    /// Its bindings are applied when it shows up, not dropped.
+    #[tokio::test]
+    async fn bindings_of_a_worker_discovered_after_it_answered_are_applied() {
+        let recorded = RecordedSession::new().await;
+        let booted = recorded.boot().await;
+        let live = SessionAffinityId::new("live");
+        assert_eq!(booted.query_target(&live, None).unwrap(), None);
+
+        recorded.register_worker().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while booted.query_target(&live, None).unwrap() != Some(recorded.target()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the late-discovered worker's binding should be applied");
     }
 
     async fn wait_for_registration_count(

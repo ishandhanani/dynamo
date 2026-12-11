@@ -13,12 +13,12 @@ use dynamo_kv_indexer::host::{
 use dynamo_router_protocol::worker::{DpRank, WorkerId};
 use dynamo_runtime::{
     component::{Component, Instance},
-    discovery::DiscoveryQuery,
+    discovery::{DiscoveryInstance, DiscoveryQuery},
     pipeline::{AddressedPushRouter, AddressedRequest, AsyncEngine, ManyOut, SingleIn},
     protocols::maybe_error::MaybeError,
     traits::DistributedRuntimeProvider,
 };
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 
 use crate::indexer::reply::WorkerKvQueryReply;
 
@@ -165,71 +165,88 @@ pub fn worker_kv_query_endpoint_name(publisher_id: u64) -> String {
     format!("{WORKER_KV_QUERY_ENDPOINT_PREFIX}{publisher_id:x}")
 }
 
-/// Query every discovered `worker_kv_query_source_*` endpoint on `component` for its
-/// recorded session-affinity snapshot, leaving out sessions idle for `max_idle` or longer.
-/// Older N-2 workers that do not understand
-/// `WorkerKvQueryKind::SessionSnapshot` are skipped gracefully.
+/// Session snapshot queries in flight at once. Each is one small request to a different
+/// worker, and a worker that never answers holds its slot for the whole timeout.
+const SESSION_SNAPSHOT_QUERY_CONCURRENCY: usize = 256;
+
+/// Ask every `worker_kv_query_source_*` endpoint on `component` for the session-affinity
+/// bindings it recorded, leaving out sessions idle for `max_idle` or longer, and yield each
+/// worker's reply as it arrives.
+///
+/// The queries run concurrently, so one slow worker does not hold back the others. A worker
+/// older than `WorkerKvQueryKind::SessionSnapshot` cannot decode the query and sends no
+/// reply: it is skipped when `timeout` expires, and it logs the failed decode.
 pub async fn recover_worker_session_affinity(
     component: &Component,
     max_idle: Duration,
     timeout: Duration,
-) -> Result<Vec<(WorkerId, WorkerSessionAffinityEntry)>> {
-    let transport = RuntimeWorkerQueryTransport::new(component).await?;
-    let instances = component
+) -> Result<impl Stream<Item = (WorkerId, Vec<WorkerSessionAffinityEntry>)> + Send + 'static> {
+    let transport = Arc::new(RuntimeWorkerQueryTransport::new(component).await?);
+    let endpoints = component
         .drt()
         .discovery()
         .list(DiscoveryQuery::ComponentEndpoints {
             namespace: component.namespace().name(),
             component: component.name().to_string(),
         })
-        .await?;
+        .await?
+        .into_iter()
+        .filter_map(|spec| match spec {
+            DiscoveryInstance::Endpoint(instance)
+                if instance
+                    .endpoint
+                    .starts_with(WORKER_KV_QUERY_ENDPOINT_PREFIX) =>
+            {
+                Some(instance)
+            }
+            _ => None,
+        });
+    let max_idle_ms = Some(max_idle.as_millis() as u64);
 
-    let mut recovered = Vec::new();
-    for spec in instances {
-        let dynamo_runtime::discovery::DiscoveryInstance::Endpoint(instance) = spec else {
-            continue;
-        };
-        if !instance
-            .endpoint
-            .starts_with(WORKER_KV_QUERY_ENDPOINT_PREFIX)
-        {
-            continue;
-        }
-        let instance_id = instance.instance_id;
-        let request = WorkerKvQueryRequest {
-            worker_id: instance_id,
-            dp_rank: 0,
-            start_event_id: None,
-            end_event_id: None,
-            supports_tree_dump_failed: true,
-            kind: WorkerKvQueryKind::SessionSnapshot {
-                max_idle_ms: Some(max_idle.as_millis() as u64),
-            },
-        };
-        match tokio::time::timeout(timeout, transport.query(instance, request)).await {
-            Ok(Ok(WorkerKvQueryResponse::SessionSnapshot {
-                worker_id,
-                sessions,
-            })) => {
-                for entry in sessions {
-                    recovered.push((worker_id, entry));
+    let replies = futures::stream::iter(endpoints)
+        .map(move |instance| {
+            let transport = Arc::clone(&transport);
+            async move {
+                let instance_id = instance.instance_id;
+                let request = WorkerKvQueryRequest {
+                    worker_id: instance_id,
+                    dp_rank: 0,
+                    start_event_id: None,
+                    end_event_id: None,
+                    supports_tree_dump_failed: true,
+                    kind: WorkerKvQueryKind::SessionSnapshot { max_idle_ms },
+                };
+                match tokio::time::timeout(timeout, transport.query(instance, request)).await {
+                    Ok(Ok(WorkerKvQueryResponse::SessionSnapshot {
+                        worker_id,
+                        sessions,
+                    })) => Some((worker_id, sessions)),
+                    Ok(Ok(_)) => {
+                        tracing::debug!(
+                            instance_id,
+                            "worker answered the session snapshot query with another response kind"
+                        );
+                        None
+                    }
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            %error,
+                            instance_id,
+                            "skipping worker session-affinity recovery (unsupported or unavailable)"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            instance_id,
+                            "timed out querying worker session-affinity snapshot"
+                        );
+                        None
+                    }
                 }
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(
-                    %error,
-                    instance_id,
-                    "skipping worker session-affinity recovery (unsupported or unavailable)"
-                );
-            }
-            Err(_) => {
-                tracing::debug!(
-                    instance_id,
-                    "timed out querying worker session-affinity snapshot"
-                );
-            }
-        }
-    }
-    Ok(recovered)
+        })
+        .buffer_unordered(SESSION_SNAPSHOT_QUERY_CONCURRENCY)
+        .filter_map(std::future::ready);
+    Ok(replies)
 }
