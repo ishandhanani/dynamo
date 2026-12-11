@@ -802,24 +802,35 @@ impl State {
         expired || cleared || resumed || paused
     }
 
+    /// Whether a `Sent` for `request_id` leaves the ledger as it is: the request is not in
+    /// it, or the gate committed it and the selector chose the worker its program is on.
+    pub(crate) fn sent_changes_nothing(&self, request_id: &str, worker: WorkerWithDpRank) -> bool {
+        self.requests.get(request_id).is_none_or(|request| {
+            request.phase == RequestPhase::Dispatched && !self.reassigned(request, worker)
+        })
+    }
+
+    /// Whether the selector sent `request`'s turn to a worker other than its program's.
+    fn reassigned(&self, request: &RequestState, worker: WorkerWithDpRank) -> bool {
+        !request.session_final
+            && self
+                .programs
+                .get(&request.session_id)
+                .is_some_and(|program| program.assigned_worker != Some(worker))
+    }
+
     /// Records the worker the selector chose for a dispatched turn.
     fn sent(&mut self, request_id: &str, worker: WorkerWithDpRank) -> bool {
         let Some(request) = self.requests.get(request_id) else {
             return false;
         };
-        if request.session_final {
+        // The selector usually honors the gate's target, which leaves the ledger as it was.
+        if !self.reassigned(request, worker) {
             return false;
         }
         let session_id = request.session_id.clone();
-        // The selector usually honors the gate's target, which leaves the ledger as it was.
-        let reassigned = self
-            .programs
-            .get(&session_id)
-            .is_some_and(|program| program.assigned_worker != Some(worker));
-        if reassigned {
-            self.set_assignment(&session_id, Some(worker));
-        }
-        reassigned
+        self.set_assignment(&session_id, Some(worker));
+        true
     }
 
     fn finish_request(

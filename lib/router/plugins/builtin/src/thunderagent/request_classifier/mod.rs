@@ -213,8 +213,17 @@ impl Inner {
 
     fn on_event(&self, event: ClassifyEvent) {
         let request_id = match &event {
-            ClassifyEvent::Sent { request_id, .. }
-            | ClassifyEvent::Completed { request_id, .. }
+            ClassifyEvent::Sent { request_id, worker } => {
+                // Every request sends this, and most change nothing: a request without a
+                // session is not in the ledger, and the selector usually takes the worker
+                // the gate committed. Those return before the capacity snapshot and the
+                // drain, neither of which they need.
+                if self.state.lock().sent_changes_nothing(request_id, *worker) {
+                    return;
+                }
+                request_id
+            }
+            ClassifyEvent::Completed { request_id, .. }
             | ClassifyEvent::Aborted { request_id, .. } => request_id,
             _ => return,
         };
@@ -709,6 +718,45 @@ mod tests {
                 target: Some(WorkerWithDpRank::new(1, 0))
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_that_changes_nothing_takes_no_capacity_snapshot() {
+        let snapshot = capacities(&[(1, 1_000), (2, 1_000)]);
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&taken);
+        let mut classifier = ThunderAgentClassifier::new(
+            config(),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&snapshot)
+            }),
+        )
+        .unwrap();
+        let gate = classifier.dispatch_gate().unwrap();
+        let session = SessionContext::new("a".into(), None, None, None);
+        let worker = WorkerWithDpRank::new(1, 0);
+        assert!(classify(&mut classifier, session_request("a1", "a", 200)).is_ok());
+        gate.dispatched(&head("a1", &session, 200), Some(worker));
+        let sent = |request_id: &str, worker| ClassifyEvent::Sent {
+            request_id: request_id.to_owned(),
+            worker,
+        };
+
+        // Past the life of the snapshot the dispatch took, so whoever needs one takes it anew.
+        tokio::time::advance(CAPACITY_SNAPSHOT_TTL * 2).await;
+        let before = taken.load(Ordering::Relaxed);
+        // Neither the selector agreeing with the gate nor a request without a session does.
+        classifier.on_event(sent("a1", worker)).await;
+        classifier.on_event(sent("plain", worker)).await;
+        assert_eq!(taken.load(Ordering::Relaxed), before);
+
+        // A selector that chose another worker moves the program, and the ledger rebalances.
+        let other = WorkerWithDpRank::new(2, 0);
+        classifier.on_event(sent("a1", other)).await;
+        assert_eq!(taken.load(Ordering::Relaxed), before + 1);
+        let state = classifier.inner.state.lock();
+        assert_eq!(state.programs["a"].assigned_worker, Some(other));
     }
 
     #[tokio::test]
