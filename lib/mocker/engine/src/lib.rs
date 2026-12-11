@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use dynamo_backend_common::kv_publisher::{
-    KvEventPublisher, KvEventSourceConfig, WorkerMetricsPublisher,
+    KvEventPublisher, KvEventSourceConfig, LocalKvIndexer, WorkerMetricsPublisher,
 };
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_frontend_protocols::worker::FinishReason;
@@ -303,6 +303,9 @@ struct MockerExecutionContext {
     native_metrics: Arc<NativeMockerMetrics>,
     /// Keep ZMQ relay publishers alive until their engines finish shutting down.
     _relay_publishers: OnceCell<Vec<Option<KvEventPublisher>>>,
+    /// Each rank's local KV indexer, when it has one. Stamped requests record their session
+    /// there for a router that boots later.
+    session_indexers: OnceCell<Vec<Option<Arc<LocalKvIndexer>>>>,
     /// Forward pass metrics publisher (kept alive for the engine lifetime).
     _fpm_publisher: OnceCell<dynamo_fpm::FpmDirectPublisher>,
 }
@@ -384,6 +387,7 @@ impl MockerExecutionContext {
             metrics_tasks: TaskTracker::new(),
             native_metrics,
             _relay_publishers: OnceCell::new(),
+            session_indexers: OnceCell::new(),
             _fpm_publisher: OnceCell::new(),
         }
     }
@@ -541,7 +545,7 @@ impl MockerExecutionContext {
             }
         };
 
-        let (engines, relay_publishers, handoff_session_permits) =
+        let (engines, relay_publishers, session_indexers, handoff_session_permits) =
             match self.start_engines(kv_endpoint, fpm_sinks).await {
                 Ok(started) => started,
                 Err(error) => {
@@ -575,6 +579,10 @@ impl MockerExecutionContext {
         assert!(
             self._relay_publishers.set(relay_publishers).is_ok(),
             "mocker relay publishers initialized more than once"
+        );
+        assert!(
+            self.session_indexers.set(session_indexers).is_ok(),
+            "mocker session indexers initialized more than once"
         );
         assert!(
             self.handoff_session_permits
@@ -680,17 +688,20 @@ impl MockerExecutionContext {
     ) -> Result<(
         Vec<LiveEngine>,
         Vec<Option<KvEventPublisher>>,
+        Vec<Option<Arc<LocalKvIndexer>>>,
         Vec<Arc<Semaphore>>,
     )> {
         let args = &self.engine_args;
         let mut engine_configs = Vec::with_capacity(args.dp_size as usize);
         let mut relay_publishers = Vec::with_capacity(args.dp_size as usize);
+        let mut session_indexers = Vec::with_capacity(args.dp_size as usize);
         let mut handoff_session_permits = Vec::with_capacity(args.dp_size as usize);
 
         for (dp_rank, fpm_publisher) in (0..args.dp_size).zip(fpm_sinks) {
-            let (kv_event_publishers, relay_publisher): (
+            let (kv_event_publishers, relay_publisher, session_indexer): (
                 KvEventPublishers,
                 Option<KvEventPublisher>,
+                Option<Arc<LocalKvIndexer>>,
             ) = match endpoint {
                 Some(endpoint) if args.runtime.zmq_kv_events_port.is_some() => {
                     let zmq_port = args.runtime.zmq_kv_events_port.unwrap() + dp_rank as u16;
@@ -725,18 +736,22 @@ impl MockerExecutionContext {
                                 dp_rank,
                                 None,
                             ) {
-                                Ok(publisher) => (
-                                    KvEventPublishers::new(
-                                        None,
-                                        Some(Arc::new(sink) as Arc<dyn RawKvEventSink>),
-                                    ),
-                                    Some(publisher),
-                                ),
+                                Ok(publisher) => {
+                                    let session_indexer = publisher.local_indexer();
+                                    (
+                                        KvEventPublishers::new(
+                                            None,
+                                            Some(Arc::new(sink) as Arc<dyn RawKvEventSink>),
+                                        ),
+                                        Some(publisher),
+                                        session_indexer,
+                                    )
+                                }
                                 Err(e) => {
                                     tracing::error!(
                                         "Failed to create KV event relay for dp_rank {dp_rank}: {e}"
                                     );
-                                    (KvEventPublishers::default(), None)
+                                    (KvEventPublishers::default(), None, None)
                                 }
                             }
                         }
@@ -744,7 +759,7 @@ impl MockerExecutionContext {
                             tracing::error!(
                                 "Failed to create ZMQ KV event sink for dp_rank {dp_rank}: {e}"
                             );
-                            (KvEventPublishers::default(), None)
+                            (KvEventPublishers::default(), None, None)
                         }
                     }
                 }
@@ -757,23 +772,27 @@ impl MockerExecutionContext {
                         dp_rank,
                         None,
                     ) {
-                        Ok(publisher) => (
-                            KvEventPublishers::new(
-                                Some(Arc::new(KvEventSinkAdapter(publisher))
-                                    as Arc<dyn KvCacheEventSink>),
+                        Ok(publisher) => {
+                            let session_indexer = publisher.local_indexer();
+                            (
+                                KvEventPublishers::new(
+                                    Some(Arc::new(KvEventSinkAdapter(publisher))
+                                        as Arc<dyn KvCacheEventSink>),
+                                    None,
+                                ),
                                 None,
-                            ),
-                            None,
-                        ),
+                                session_indexer,
+                            )
+                        }
                         Err(e) => {
                             tracing::error!(
                                 "Failed to create KV event publisher for dp_rank {dp_rank}: {e}"
                             );
-                            (KvEventPublishers::default(), None)
+                            (KvEventPublishers::default(), None, None)
                         }
                     }
                 }
-                None => (KvEventPublishers::default(), None),
+                None => (KvEventPublishers::default(), None, None),
             };
 
             engine_configs.push(LiveEngineConfig {
@@ -781,6 +800,7 @@ impl MockerExecutionContext {
                 fpm_publisher,
             });
             relay_publishers.push(relay_publisher);
+            session_indexers.push(session_indexer);
             handoff_session_permits
                 .push(Arc::new(Semaphore::new(args.effective_handoff_capacity())));
         }
@@ -792,7 +812,12 @@ impl MockerExecutionContext {
             engine_configs,
             RequestOutputBuffering::FullResponse,
         )?;
-        Ok((engines, relay_publishers, handoff_session_permits))
+        Ok((
+            engines,
+            relay_publishers,
+            session_indexers,
+            handoff_session_permits,
+        ))
     }
 
     /// Start background tasks to publish metrics on change
@@ -906,6 +931,26 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let native_sglang_terminal = native_sglang.is_some();
 
         let dp_rank = self.resolve_dp_rank(&request);
+        // The router binds the session when a stream comes back, an error stream included,
+        // and not when this returns `Err`. So the stamp is recorded where a stream is returned
+        // and never on entry: an `Err` must leave no record for a later router to recover.
+        // The error stream returned above, before a rank is chosen, records nothing: no rank
+        // served that request.
+        let record_session = || {
+            let routing = request.routing.as_ref()?;
+            let stamp = routing.session_affinity.as_ref()?;
+            let indexer = self
+                .session_indexers
+                .get()?
+                .get(dp_rank as usize)?
+                .as_ref()?;
+            Some(indexer.begin_session_request(
+                &stamp.session_id,
+                routing.dp_rank,
+                stamp.sequence,
+                stamp.writer_id,
+            ))
+        };
 
         // A client can pick dp_rank with `x-dynamo-dp-rank` plus an explicit worker.
         if dp_rank >= self.engine_args.dp_size {
@@ -923,6 +968,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             1
         } else {
             let Some(max_tokens) = request.stop_conditions.max_tokens else {
+                drop(record_session());
                 return Ok(error_stream(
                     &ctx,
                     invalid_argument(
@@ -989,6 +1035,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             && let Err(message) =
                 metadata.validate_candidate_output_budget(effective_max_output_tokens)
         {
+            drop(record_session());
             return Ok(error_stream(
                 &ctx,
                 invalid_argument(message.clone(), message),
@@ -1453,7 +1500,10 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
 
         let mut completion_tokens = 0_usize;
         let mut cached_tokens = None;
+        let session_request = record_session();
         let stream = UnboundedReceiverStream::new(stream_rx).map(move |mut output| {
+            // Captured so the session stays in flight until this stream is dropped.
+            let _ = &session_request;
             if let Some(metadata) = native_sglang.as_ref() {
                 completion_tokens = completion_tokens.saturating_add(output.token_ids.len());
                 sglang::adapt(metadata, &mut output, completion_tokens, &mut cached_tokens);
@@ -1792,6 +1842,174 @@ mod tests {
         expected_finish.engine_data = Some(Box::new(kv_cache_hit_engine_data(3, 0)));
         assert_eq!(stream.next().await.unwrap().data.unwrap(), expected_finish);
         assert!(stream.next().await.is_none());
+    }
+
+    /// The mocker serves its own requests, not through `EngineAdapter`, so it records the
+    /// router's session stamp itself: on the serving rank's local indexer, in flight until
+    /// the response stream is dropped.
+    #[tokio::test]
+    async fn stamped_request_is_recorded_until_its_stream_is_dropped() {
+        let args = MockerConfig::from_value(serde_json::json!({
+            "engine": {
+                "block_size": 4,
+                "num_gpu_blocks": 64,
+                "max_num_batched_tokens": 64,
+                "speedup_ratio": 1000.0
+            }
+        }))
+        .unwrap();
+        let live = LiveEngine::start(args.clone(), 0).unwrap();
+        let engine = MockerExecutionContext::new(args);
+        assert!(engine.engines.set(vec![live]).is_ok());
+
+        let drt = DistributedRuntime::new(
+            dynamo_runtime::Runtime::from_current().unwrap(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let endpoint = drt
+            .namespace(format!("mocker-session-{}", Uuid::new_v4()))
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let publisher =
+            KvEventPublisher::new_with_local_indexer(endpoint, 4, None, true, 0, None).unwrap();
+        let indexer = publisher.local_indexer().expect("local indexer");
+        assert!(
+            engine
+                .session_indexers
+                .set(vec![Some(indexer.clone())])
+                .is_ok()
+        );
+        // Sessions a router with a 1 ms TTL would still recover: those in flight.
+        let in_flight = || indexer.session_affinity_snapshot(Some(Duration::from_millis(1)));
+
+        let mut request = decode_request(12, 2);
+        request.routing_mut().session_affinity = Some(
+            dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp {
+                session_id: "stamped".into(),
+                sequence: 7,
+                writer_id: 1,
+            },
+        );
+        let mut stream = engine.generate(SingleIn::new(request)).await.unwrap();
+        // Still in flight after longer than that TTL, because the stream is open.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let recorded = in_flight();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            (recorded[0].session_id.as_str(), recorded[0].sequence),
+            ("stamped", 7)
+        );
+
+        while stream.next().await.is_some() {}
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(in_flight().is_empty());
+        assert_eq!(indexer.session_affinity_snapshot(None).len(), 1);
+    }
+
+    /// The router binds a session when a stream comes back, an error stream included, and
+    /// not when the request fails with `Err`. Only the first may leave a record, or a later
+    /// router recovers a binding that no router ever had.
+    #[tokio::test]
+    async fn only_a_stamped_request_that_gets_a_stream_is_recorded() {
+        use dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp;
+
+        let args = MockerConfig::from_value(serde_json::json!({
+            "engine": {
+                "worker_type": WorkerType::Decode,
+                "block_size": 4,
+                "num_gpu_blocks": 64,
+                "max_num_batched_tokens": 64,
+                "speedup_ratio": 1000.0
+            }
+        }))
+        .unwrap();
+        let live = LiveEngine::start(args.clone(), 0).unwrap();
+        let engine = MockerExecutionContext::new(args);
+        assert!(engine.engines.set(vec![live]).is_ok());
+
+        let drt = DistributedRuntime::new(
+            dynamo_runtime::Runtime::from_current().unwrap(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let endpoint = drt
+            .namespace(format!("mocker-session-{}", Uuid::new_v4()))
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let publisher =
+            KvEventPublisher::new_with_local_indexer(endpoint, 4, None, true, 0, None).unwrap();
+        let indexer = publisher.local_indexer().expect("local indexer");
+        assert!(
+            engine
+                .session_indexers
+                .set(vec![Some(indexer.clone())])
+                .is_ok()
+        );
+        let stamped = |mut request: PreprocessedRequest, session_id: &str| {
+            request.routing_mut().session_affinity = Some(SessionAffinityStamp {
+                session_id: session_id.to_string(),
+                sequence: 7,
+                writer_id: 1,
+            });
+            SingleIn::new(request)
+        };
+        let recorded = || {
+            let mut ids: Vec<String> = indexer
+                .session_affinity_snapshot(None)
+                .into_iter()
+                .map(|entry| entry.session_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        // A disaggregated request with bootstrap info and no handoff id fails before any
+        // stream exists.
+        let refused = stamped(dp_rank_request(Some(1), None), "refused");
+        assert!(engine.generate(refused).await.is_err());
+        assert!(recorded().is_empty());
+
+        // A client-input error comes back as a stream of that one error.
+        let mut bad_input = decode_request(3, 1);
+        bad_input.stop_conditions.max_tokens = None;
+        let mut stream = engine
+            .generate(stamped(bad_input, "error-stream"))
+            .await
+            .unwrap();
+        assert!(stream.next().await.unwrap().err().is_some());
+        assert_eq!(recorded(), ["error-stream"]);
+    }
+
+    /// A request that names no rank takes the next one in turn. Serving it and recording
+    /// its session is one turn: a second one would serve the request on one rank and record
+    /// its session on another, and skip a rank for the next request.
+    #[tokio::test]
+    async fn stamped_request_without_a_rank_takes_one_turn_of_the_rank_rotation() {
+        use dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp;
+
+        let engine = dp_rank_engine(EngineType::Vllm, WorkerType::Aggregated, 2);
+        for turn in 1..=4 {
+            // Without `max_tokens` the mocker answers with an error stream as soon as it has
+            // chosen the rank, so no live engine is needed.
+            let mut request = decode_request(3, 1);
+            request.stop_conditions.max_tokens = None;
+            request.routing_mut().session_affinity = Some(SessionAffinityStamp {
+                session_id: "s".to_string(),
+                sequence: 7,
+                writer_id: 1,
+            });
+            let mut stream = engine.generate(SingleIn::new(request)).await.unwrap();
+            assert!(stream.next().await.unwrap().err().is_some());
+            assert_eq!(engine.unset_dp_rank_counter.load(Ordering::Relaxed), turn);
+        }
     }
 
     #[tokio::test]

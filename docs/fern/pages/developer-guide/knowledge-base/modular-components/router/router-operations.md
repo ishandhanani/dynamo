@@ -20,6 +20,8 @@ The KV router maintains two independent state families with different synchroniz
 
 For the architecture behind these states, see [Router Design](router-design.md).
 
+With session affinity enabled, each router also keeps the session bindings. See [Session Affinity State](#session-affinity-state).
+
 ### Prefix Cache State
 
 Prefix cache state is maintained by the KV indexer in each router or frontend. In event-driven mode, workers publish KV `Stored` and `Removed` events, and each router replica consumes those events to update its radix tree. Because KV events are distributed through the event plane, multiple router replicas naturally receive the same prefix-cache updates; they do not need router-to-router synchronization for prefix blocks.
@@ -63,6 +65,12 @@ With replica sync enabled, a new router still starts with zero active-block know
 
 To keep long-running streams from being reclaimed on other replicas, the router that owns a request re-sends its prefill-complete event every `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS / 2` seconds (150 by default) once the request is past prefill. Each replica counts that event as progress on its copy. The event only keeps an existing copy alive: a replica that missed the request's add event, or already reclaimed its copy, has no copy until the request ends. Set the same `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` on every replica: a replica whose interval is less than half of another's can reclaim its copy of that router's long-running streams between two of these events.
 
+### Session Affinity State
+
+Session affinity state is the table of session-to-worker bindings that a router keeps when `--router-session-affinity-ttl-secs` is set. It is separate from the two KV state families above, and has its own synchronization between replicas and its own recovery.
+
+#### Session Affinity Replica Synchronization
+
 Session-affinity synchronization starts automatically when
 `--router-session-affinity-ttl-secs` is set. That path is best effort: each replica
 owns its local idle TTL, rejects targets outside its local worker membership, and
@@ -70,6 +78,25 @@ keeps the first live binding it observes. The origin publishes after dispatch fo
 concurrent visibility and again when the lease ends to restart peer idle timers.
 Long requests and dropped completion updates can temporarily desynchronize those
 timers. Use ingress stickiness or authoritative storage when affinity must be strict.
+
+#### Session Affinity Recovery on Router Start
+
+A router that starts after its peers does not receive the bindings they already hold, so it recovers them from the workers. Each router stamps an affinity-routed request with the session ID and the version of the binding. The worker records the stamp in the local indexer of the rank that serves the request, and counts the session's idle time from the end of its last response stream. When a router starts, and before it serves requests, it asks every worker for the sessions that have been idle for less than its TTL, and binds each session to the worker that reports the newest version, with the TTL that remains. The prefill hop of a disaggregated deployment recovers its own sessions the same way but in the background, each time its prefill worker set is activated, so that activation does not wait for the workers.
+
+Recovery is best effort and bounded:
+
+- A worker has two seconds to answer, and the router waits at most three seconds for all of them.
+- Each worker rank remembers at most 65,536 sessions and drops the least recently used one beyond that.
+- A session bound to a worker that does not answer is not recovered. Its next request binds it again as a new session.
+
+Recovery needs a worker that records the stamp and serves a local indexer:
+
+| Worker | Recovers sessions |
+|--------|-------------------|
+| `dynamo.mocker` | Yes, when the worker runs a local indexer: it is not a decode worker, and prefix caching is on (the default; `--no-enable-prefix-caching` turns it off). A mocker configured with `--extra-engine-args` must also set `"dynamo": {"enable_local_indexer": true}` in that configuration, where it is off by default; without `--extra-engine-args` the local indexer is on |
+| Rust engine sidecars and engines hosted by `dynamo.common.backend.Worker` | Yes, when the worker runs a local indexer: `enable_kv_routing` and `enable_local_indexer` are on (both are by default), the engine declares KV event sources and reports a KV cache block size, and the worker is not an encode worker |
+| `dynamo.vllm`, `dynamo.sglang`, and `dynamo.trtllm` Python workers | No. They do not record the stamp |
+| Workers from a release without the session snapshot query | No. They cannot decode the query, log a failed request, and never answer, so a starting router waits the two seconds for them |
 
 ## Dynamo-Native Remote Indexer
 

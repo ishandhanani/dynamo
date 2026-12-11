@@ -407,6 +407,7 @@ struct CompletedBuiltinDispatch {
     worker_ids: Mutex<Vec<u64>>,
     dp_ranks: Mutex<Vec<Option<u32>>>,
     elapsed_since_arrival_ms: Mutex<Vec<Option<f64>>>,
+    session_affinity: Mutex<Vec<Option<SessionAffinityStamp>>>,
     fails: AtomicBool,
     unfinished: AtomicBool,
 }
@@ -425,6 +426,12 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
             .lock()
             .unwrap()
             .push(content.routing.as_ref().and_then(|routing| routing.dp_rank));
+        self.session_affinity.lock().unwrap().push(
+            content
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.session_affinity.clone()),
+        );
         self.elapsed_since_arrival_ms
             .lock()
             .unwrap()
@@ -946,6 +953,12 @@ async fn builtin_affinity_uses_common_host_for_every_policy() {
             dispatch.worker_ids.lock().unwrap().as_slice(),
             &[worker_id; 2]
         );
+        // The request that binds the session and the one that reuses the binding carry the
+        // same stamp: the version reserved for the first is the one its commit bound.
+        let stamps = dispatch.session_affinity.lock().unwrap().clone();
+        let bound = stamps[0].as_ref().expect("first dispatch is stamped");
+        assert_eq!(bound.session_id, session_id);
+        assert_eq!(stamps[1].as_ref(), Some(bound), "{mode:?}");
     }
 
     runtime.shutdown();
@@ -1068,8 +1081,101 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
         while stream.next().await.is_some() {}
         assert_eq!(dispatch.worker_ids.lock().unwrap().last(), Some(&101));
         assert_eq!(dispatch.dp_ranks.lock().unwrap().last(), Some(&Some(1)));
+        // The session stayed bound to worker 101 throughout, so only the dispatches to 101
+        // are stamped: worker 202 served two fallbacks and must not report the session.
+        let stamps = dispatch.session_affinity.lock().unwrap().clone();
+        let bound = stamps[0].clone();
+        assert!(bound.is_some());
+        assert_eq!(
+            stamps,
+            [bound.clone(), bound.clone(), None, None, bound],
+            "stamps for {mode:?}, transport_fallback={transport_fallback}"
+        );
         drop(host);
     }
+    runtime.shutdown();
+}
+
+/// A `Soft` rebind takes its new version at commit, after the request was sent. The request
+/// must still carry that version: stamped with the version of the binding it leaves, the old
+/// and the new worker record the same one and a cold-booted router cannot tell which holds
+/// the session.
+#[tokio::test]
+#[serial_test::serial]
+async fn builtin_soft_rebind_stamps_the_version_it_commits() {
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("builtin-soft-rebind-stamp".to_string())
+        .unwrap()
+        .component("workers".to_string())
+        .unwrap()
+        .endpoint("generate".to_string());
+    let mut client = endpoint.client().await.unwrap();
+    tokio::task::yield_now().await;
+    let id = endpoint.id();
+    let instances: Vec<_> = [101, 202]
+        .into_iter()
+        .map(|instance_id| Instance {
+            namespace: id.namespace.clone(),
+            component: id.component.clone(),
+            endpoint: id.name.clone(),
+            instance_id,
+            transport: dynamo_runtime::component::TransportType::Nats(format!(
+                "soft-rebind-stamp.{instance_id}"
+            )),
+            device_type: None,
+            request_plane_codec: None,
+        })
+        .collect();
+    let (_source_tx, source_rx) = watch::channel(instances);
+    client.instance_source = Arc::new(source_rx);
+    client.override_discovered_instances(vec![101, 202]);
+    client.override_instance_avail(vec![101, 202]);
+    let load_context = test_load_context(&client).await;
+    let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+    let (host, affinity) = builtin_host_with_affinity(
+        client.clone(),
+        RouterMode::RoundRobin,
+        dispatch.clone(),
+        load_context,
+        crate::session_affinity::SessionAffinityMode::Soft,
+    )
+    .await;
+    let dispatch_once = || async {
+        let mut stream = host
+            .generate(affinity_request("rebound", None))
+            .await
+            .unwrap();
+        while stream.next().await.is_some() {}
+        *dispatch.worker_ids.lock().unwrap().last().unwrap()
+    };
+
+    // A worker-only binding follows the dispatch, so overloading its worker rebinds it.
+    let original = dispatch_once().await;
+    client.set_overloaded_instances(&[original]);
+    let rebound = dispatch_once().await;
+    assert_ne!(rebound, original);
+    assert_eq!(
+        affinity
+            .query_target(&SessionAffinityId::new("rebound"), None)
+            .unwrap(),
+        Some(AffinityTarget::worker(rebound))
+    );
+    assert_eq!(dispatch_once().await, rebound);
+
+    let stamps = dispatch.session_affinity.lock().unwrap().clone();
+    let [Some(first), Some(rebinding), Some(after)] = stamps.as_slice() else {
+        panic!("every dispatch is stamped: {stamps:?}");
+    };
+    assert!(
+        (rebinding.sequence, rebinding.writer_id) > (first.sequence, first.writer_id),
+        "{stamps:?}"
+    );
+    assert_eq!(after, rebinding);
+    drop(host);
     runtime.shutdown();
 }
 
@@ -2542,6 +2648,7 @@ struct PendingThenCompletedDispatch {
     worker_ids: Mutex<Vec<u64>>,
     elapsed_since_arrival_ms: Mutex<Vec<Option<f64>>>,
     priorities: Mutex<Vec<Option<i32>>>,
+    session_affinity: Mutex<Vec<Option<SessionAffinityStamp>>>,
 }
 
 #[async_trait]
@@ -2568,6 +2675,12 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
                 .routing
                 .as_ref()
                 .and_then(|routing| routing.priority),
+        );
+        self.session_affinity.lock().unwrap().push(
+            content
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.session_affinity.clone()),
         );
         let output = Annotated::from_data(LLMEngineOutput {
             finish_reason: Some(FinishReason::Stop),
@@ -2684,6 +2797,43 @@ async fn kv_dispatch_adds_local_time_to_an_upstream_stamp() {
             "{stamps:?}, tracker age {age_ms} ms"
         );
     }
+    drop(router);
+    runtime.shutdown();
+}
+
+/// The worker records the stamp for a router that boots later, so the stamp must be the
+/// binding this router commits, and only this router's: a stamp the request arrived with,
+/// from a router upstream, is another table's version.
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_dispatch_stamps_the_session_binding_it_commits() {
+    let (router, dispatch, _, runtime) = router_with_recorded_dispatch_and_affinity(
+        "kv-session-affinity-stamp",
+        Some(Duration::from_secs(60)),
+    )
+    .await;
+    for _ in 0..2 {
+        let mut stream = router
+            .generate(affinity_request("stamped", None))
+            .await
+            .unwrap();
+        while stream.next().await.is_some() {}
+    }
+    let mut upstream = request();
+    upstream.routing_mut().session_affinity = Some(SessionAffinityStamp {
+        session_id: "upstream".to_string(),
+        sequence: 7,
+        writer_id: 9,
+    });
+    let mut stream = router.generate(Context::new(upstream)).await.unwrap();
+    while stream.next().await.is_some() {}
+
+    let stamps = dispatch.session_affinity.lock().unwrap().clone();
+    assert_eq!(stamps.len(), 3, "{stamps:?}");
+    let bound = stamps[0].as_ref().expect("first dispatch is stamped");
+    assert_eq!(bound.session_id, "stamped");
+    assert_eq!(stamps[1].as_ref(), Some(bound));
+    assert_eq!(stamps[2], None);
     drop(router);
     runtime.shutdown();
 }

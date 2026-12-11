@@ -375,6 +375,305 @@ mod local_indexer_tests {
         }
     }
 
+    #[tokio::test]
+    async fn worker_session_table_is_bounded_and_drops_the_least_recently_used() {
+        let indexer = LocalKvIndexer::new(
+            CancellationToken::new(),
+            16,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            4,
+        );
+        let capacity = crate::local::MAX_WORKER_SESSION_AFFINITY_ENTRIES.get();
+        for i in 0..capacity {
+            drop(indexer.begin_session_request(&format!("s{i}"), Some(0), i as u64, 1));
+        }
+        // A request for `s0` leaves `s1` as the session used longest ago.
+        drop(indexer.begin_session_request("s0", Some(0), 0, 1));
+        drop(indexer.begin_session_request("overflow", Some(0), capacity as u64, 1));
+
+        let recorded: std::collections::HashSet<String> = indexer
+            .session_affinity_snapshot(None)
+            .into_iter()
+            .map(|entry| entry.session_id)
+            .collect();
+        assert_eq!(recorded.len(), capacity);
+        assert!(recorded.contains("overflow"));
+        assert!(recorded.contains("s0"));
+        assert!(!recorded.contains("s1"));
+    }
+
+    /// The session table on synthetic instants: `ms(n)` is `n` milliseconds after a fixed start.
+    fn session_table(
+        capacity: usize,
+    ) -> (
+        crate::local::WorkerSessionTable,
+        impl Fn(u64) -> std::time::Instant,
+    ) {
+        let start = std::time::Instant::now();
+        (
+            crate::local::WorkerSessionTable::with_capacity(capacity.try_into().unwrap()),
+            move |millis| start + Duration::from_millis(millis),
+        )
+    }
+
+    /// The rows of a snapshot of `table`, and how many entries it read to find them.
+    fn snapshot_rows(
+        table: &crate::local::WorkerSessionTable,
+        max_idle: Option<Duration>,
+        at: std::time::Instant,
+    ) -> (Vec<crate::local::WorkerSessionRow>, usize) {
+        let mut rows = Vec::new();
+        let read = table.snapshot(max_idle, at, &mut rows);
+        (rows, read)
+    }
+
+    fn snapshot_ids(
+        table: &crate::local::WorkerSessionTable,
+        max_idle: Option<Duration>,
+        at: std::time::Instant,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = snapshot_rows(table, max_idle, at)
+            .0
+            .into_iter()
+            .map(|row| row.session_id.to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn worker_session_idle_time_starts_when_its_last_request_ends() {
+        let (mut table, ms) = session_table(8);
+        let idle = |table: &crate::local::WorkerSessionTable, at| {
+            let (rows, _) = snapshot_rows(table, None, at);
+            assert_eq!(rows.len(), 1);
+            rows[0].idle
+        };
+
+        let generation = table.begin("s", Some(0), 10, 1, ms(0)).generation;
+        table.begin("s", Some(0), 10, 1, ms(0));
+        // A request that has been streaming for 30 ms is not 30 ms idle.
+        assert_eq!(idle(&table, ms(30)), Duration::ZERO);
+        table.end("s", generation, ms(30));
+        assert_eq!(
+            idle(&table, ms(35)),
+            Duration::ZERO,
+            "another request is still in flight"
+        );
+        table.end("s", generation, ms(40));
+        assert_eq!(idle(&table, ms(70)), Duration::from_millis(30));
+
+        // A request stamped with an older version keeps the newer binding and still counts
+        // as activity.
+        table.begin("s", Some(3), 5, 1, ms(80));
+        let row = snapshot_rows(&table, None, ms(85)).0.remove(0);
+        assert_eq!(
+            (row.sequence, row.dp_rank, row.idle),
+            (10, Some(0), Duration::ZERO)
+        );
+        table.end("s", generation, ms(90));
+        assert_eq!(idle(&table, ms(95)), Duration::from_millis(5));
+    }
+
+    /// A full table drops the least recently used session and hands its id back, so that
+    /// the caller frees it after releasing the lock.
+    #[test]
+    fn worker_session_table_hands_back_the_session_it_evicts() {
+        let (mut table, ms) = session_table(2);
+        for (at, session) in [(0, "a"), (1, "b")] {
+            let begun = table.begin(session, Some(0), 1, 1, ms(at));
+            assert!(begun.evicted.is_none());
+            table.end(session, begun.generation, ms(at));
+        }
+        // A request for `a` leaves `b` as the least recently used.
+        assert!(table.begin("a", Some(0), 1, 1, ms(2)).evicted.is_none());
+        let begun = table.begin("c", Some(0), 1, 1, ms(3));
+        assert_eq!(begun.evicted.as_deref(), Some("b"));
+
+        assert_eq!(snapshot_ids(&table, None, ms(4)), ["a", "c"]);
+    }
+
+    /// A session with a request in flight can be the least recently used and be evicted.
+    /// When it comes back it gets a new entry, and the end of the first request must not be
+    /// counted against the requests in flight on that one.
+    #[test]
+    fn worker_session_request_that_outlives_its_evicted_entry_does_not_end_the_next_one() {
+        let (mut table, ms) = session_table(2);
+        let idle_of_s = |table: &crate::local::WorkerSessionTable, at| {
+            let (rows, _) = snapshot_rows(table, None, at);
+            rows.iter()
+                .find(|row| &*row.session_id == "s")
+                .map(|row| row.idle)
+        };
+
+        let first = table.begin("s", Some(0), 1, 1, ms(0)).generation;
+        for other in ["a", "b"] {
+            let generation = table.begin(other, Some(0), 1, 1, ms(1)).generation;
+            table.end(other, generation, ms(1));
+        }
+        assert_eq!(idle_of_s(&table, ms(2)), None, "`s` was evicted in flight");
+
+        let second = table.begin("s", Some(0), 2, 1, ms(3)).generation;
+        assert_ne!(first, second);
+        table.end("s", first, ms(10));
+        assert_eq!(
+            idle_of_s(&table, ms(50)),
+            Some(Duration::ZERO),
+            "the second request is still in flight"
+        );
+        table.end("s", second, ms(60));
+        assert_eq!(idle_of_s(&table, ms(100)), Some(Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn worker_session_snapshot_leaves_out_sessions_idle_past_the_limit() {
+        let (mut table, ms) = session_table(8);
+        let generation = table.begin("idle", Some(0), 1, 1, ms(0)).generation;
+        table.end("idle", generation, ms(0));
+        table.begin("busy", Some(0), 2, 1, ms(0));
+
+        let sessions = |max_idle: Option<Duration>| snapshot_ids(&table, max_idle, ms(20));
+        assert_eq!(sessions(None), ["busy", "idle"]);
+        assert_eq!(sessions(Some(Duration::from_secs(60))), ["busy", "idle"]);
+        // 20 ms idle is past a 10 ms limit, and exactly at a 20 ms one; a session with a
+        // request in flight never is.
+        assert_eq!(sessions(Some(Duration::from_millis(10))), ["busy"]);
+        assert_eq!(sessions(Some(Duration::from_millis(20))), ["busy"]);
+        assert_eq!(sessions(Some(Duration::from_millis(21))), ["busy", "idle"]);
+    }
+
+    /// A snapshot runs under the lock every stamped request takes. On a long-lived worker
+    /// most of the table has expired, and the snapshot must not read it: it stops at the
+    /// first idle session past the limit, once it has seen every session in flight.
+    #[test]
+    fn worker_session_snapshot_reads_only_as_far_as_a_live_session_can_be() {
+        let (mut table, ms) = session_table(2_048);
+        let limit = Some(Duration::from_secs(10));
+        let finished = |table: &mut crate::local::WorkerSessionTable, session: &str, at| {
+            let generation = table.begin(session, Some(0), 1, 1, at).generation;
+            table.end(session, generation, at);
+        };
+
+        // A request that is still streaming, older than everything else in the table.
+        let long = table.begin("long", Some(0), 1, 1, ms(0)).generation;
+        for i in 0..1_000 {
+            finished(&mut table, &format!("expired-{i}"), ms(i));
+        }
+        for i in 0..3 {
+            finished(&mut table, &format!("live-{i}"), ms(100_000));
+        }
+        table.begin("busy", Some(0), 1, 1, ms(100_001));
+
+        // `long` is in flight at the far end of the list, so the whole list is read.
+        let (rows, read) = snapshot_rows(&table, limit, ms(105_000));
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().any(|row| &*row.session_id == "long"));
+        assert_eq!(read, table.len());
+
+        // Once it has ended, the snapshot reads the live sessions and one expired one.
+        table.end("long", long, ms(105_000));
+        assert_eq!(
+            snapshot_ids(&table, limit, ms(106_000)),
+            ["busy", "live-0", "live-1", "live-2", "long"]
+        );
+        assert_eq!(snapshot_rows(&table, limit, ms(106_000)).1, 6);
+        // With no limit there is nothing to stop at.
+        assert_eq!(snapshot_rows(&table, None, ms(106_000)).1, table.len());
+    }
+
+    /// A session evicted with a request in flight is no longer one the snapshot waits to see.
+    #[test]
+    fn worker_session_snapshot_does_not_look_for_an_evicted_in_flight_session() {
+        let (mut table, ms) = session_table(2);
+        table.begin("evicted", Some(0), 1, 1, ms(0));
+        for session in ["a", "b"] {
+            let generation = table.begin(session, Some(0), 1, 1, ms(1)).generation;
+            table.end(session, generation, ms(1));
+        }
+        let (rows, read) = snapshot_rows(&table, Some(Duration::from_secs(10)), ms(60_000));
+        assert!(rows.is_empty());
+        assert_eq!(read, 1);
+    }
+
+    /// A request reads its clock and then waits for the lock, so the session that took the
+    /// lock later, and sits nearer the front of the list, can carry the earlier time. The
+    /// snapshot reads on past an expired session for that slack and does not miss a live
+    /// one behind it.
+    #[test]
+    fn worker_session_snapshot_reads_past_an_expired_session_within_the_clock_slack() {
+        let (mut table, ms) = session_table(8);
+        let a = table.begin("a", Some(0), 1, 1, ms(0)).generation;
+        let b = table.begin("b", Some(0), 1, 1, ms(0)).generation;
+        // `a` takes the lock after `b` with a clock read 600 ms before `b`'s.
+        table.end("b", b, ms(1_000));
+        table.end("a", a, ms(400));
+
+        // At 10.5 s `a` has been idle 10.1 s and `b` 9.5 s.
+        let limit = Some(Duration::from_secs(10));
+        assert_eq!(snapshot_ids(&table, limit, ms(10_500)), ["b"]);
+    }
+
+    /// `WorkerKvQueryKind` is an N-2 wire type. A worker older than `SessionSnapshot` cannot
+    /// decode the request at all, so it sends no reply and the router's query times out.
+    #[test]
+    fn session_snapshot_query_does_not_decode_on_a_reader_without_the_kind() {
+        #[derive(serde::Deserialize, Default, Debug)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyKind {
+            #[default]
+            Recovery,
+            StateAgentRecovery,
+            Status,
+        }
+        #[derive(serde::Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct LegacyWorkerKvQueryRequest {
+            worker_id: WorkerId,
+            dp_rank: DpRank,
+            start_event_id: Option<u64>,
+            end_event_id: Option<u64>,
+            #[serde(default)]
+            supports_tree_dump_failed: bool,
+            #[serde(default)]
+            kind: LegacyKind,
+        }
+
+        let request = WorkerKvQueryRequest {
+            worker_id: 7,
+            dp_rank: 0,
+            start_event_id: None,
+            end_event_id: None,
+            supports_tree_dump_failed: true,
+            kind: WorkerKvQueryKind::SessionSnapshot {
+                max_idle_ms: Some(60_000),
+            },
+        };
+        let msgpack = rmp_serde::to_vec_named(&request).unwrap();
+        let json = serde_json::to_vec(&request).unwrap();
+        assert!(rmp_serde::from_slice::<LegacyWorkerKvQueryRequest>(&msgpack).is_err());
+        assert!(serde_json::from_slice::<LegacyWorkerKvQueryRequest>(&json).is_err());
+
+        // Both codecs round-trip on a current reader, and a request without the limit
+        // decodes as "no limit".
+        for decoded in [
+            rmp_serde::from_slice::<WorkerKvQueryRequest>(&msgpack).unwrap(),
+            serde_json::from_slice::<WorkerKvQueryRequest>(&json).unwrap(),
+        ] {
+            assert!(matches!(
+                decoded.kind,
+                WorkerKvQueryKind::SessionSnapshot {
+                    max_idle_ms: Some(60_000)
+                }
+            ));
+        }
+        let unlimited: WorkerKvQueryKind =
+            serde_json::from_str(r#"{"session_snapshot":{}}"#).unwrap();
+        assert!(matches!(
+            unlimited,
+            WorkerKvQueryKind::SessionSnapshot { max_idle_ms: None }
+        ));
+    }
+
     #[test]
     fn legacy_named_messagepack_query_defaults_explicit_dump_failure_capability_off() {
         #[derive(serde::Serialize)]
