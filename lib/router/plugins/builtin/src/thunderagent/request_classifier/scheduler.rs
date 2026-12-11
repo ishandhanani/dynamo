@@ -29,42 +29,65 @@ use super::super::ThunderAgentConfig;
 use super::ThunderAgentError;
 use super::capacity::WorkerCapacitySnapshot;
 
+// The wire types below are sent to every peer on every program change, as msgpack maps so a
+// field can be added later. Their keys and variant names are one or two letters: spelled
+// out, the names are two thirds of a record.
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct ProgramVersion {
+    #[serde(rename = "q")]
     pub(crate) sequence: u64,
+    #[serde(rename = "w")]
     pub(crate) writer_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ProgramStatus {
+    #[serde(rename = "R")]
     Reasoning,
+    #[serde(rename = "A")]
     Acting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ProgramLifecycle {
+    #[serde(rename = "A")]
     Active,
+    #[serde(rename = "P")]
     Paused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProgramWireEvent {
+    #[serde(rename = "s")]
     pub(crate) session_id: String,
+    #[serde(rename = "v")]
     pub(crate) version: ProgramVersion,
+    #[serde(rename = "p")]
     pub(crate) state: ProgramWireState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ProgramWireState {
+    #[serde(rename = "L")]
     Live {
+        #[serde(rename = "s")]
         status: ProgramStatus,
+        #[serde(rename = "l")]
         lifecycle: ProgramLifecycle,
-        assigned_worker: Option<WorkerWithDpRank>,
+        /// The rank as `(worker_id, dp_rank)`.
+        #[serde(rename = "w")]
+        assigned_worker: Option<(u64, u32)>,
+        #[serde(rename = "t")]
         token_total: usize,
+        #[serde(rename = "n")]
         step_count: usize,
+        #[serde(rename = "m")]
         marked_for_pause: bool,
+        #[serde(rename = "a")]
         acting_age_ms: Option<u64>,
     },
+    #[serde(rename = "T")]
     Tombstone,
 }
 
@@ -111,7 +134,9 @@ impl Program {
         ProgramWireState::Live {
             status: self.status,
             lifecycle: self.lifecycle,
-            assigned_worker: self.assigned_worker,
+            assigned_worker: self
+                .assigned_worker
+                .map(|worker| (worker.worker_id, worker.dp_rank)),
             token_total: current_token_total(self),
             step_count: self.step_count,
             marked_for_pause: self.marked_for_pause,
@@ -396,6 +421,8 @@ impl State {
                 acting_age_ms,
             } => {
                 self.tombstones.remove(&session_id);
+                let assigned_worker = assigned_worker
+                    .map(|(worker_id, dp_rank)| WorkerWithDpRank::new(worker_id, dp_rank));
                 let local_turn = self.in_flight.contains_key(&session_id);
                 let acting_since = acting_age_ms
                     .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now));
@@ -1678,7 +1705,7 @@ mod tests {
             state: ProgramWireState::Live {
                 status,
                 lifecycle: ProgramLifecycle::Active,
-                assigned_worker,
+                assigned_worker: assigned_worker.map(|worker| (worker.worker_id, worker.dp_rank)),
                 token_total,
                 step_count: 1,
                 marked_for_pause: false,
@@ -2405,6 +2432,23 @@ mod tests {
         kept.sort_unstable();
         assert_eq!(kept, ["d", "e"]);
         assert_eq!(state.tombstone_expiry.len(), 2);
+    }
+
+    #[test]
+    fn a_one_record_frame_fits_the_first_encode_buffer() {
+        // The values at their widest: a UUID session id, 64-bit ids, a six-figure context.
+        let mut record = live(
+            "0195c2e4-7b1a-7c3e-9f20-5d8a1b2c3d4e",
+            u64::MAX,
+            ProgramStatus::Reasoning,
+            Some(WorkerWithDpRank::new(u64::MAX, 1)),
+            120_000,
+        );
+        record.version.writer_id = u64::MAX;
+        let mut frame = Vec::new();
+        dynamo_state_sync_core::encode_msgpack_into(&mut frame, &[record]).unwrap();
+        // The handle starts each encode with 128 bytes; a longer frame grows it on the way.
+        assert!(frame.len() <= 128, "frame is {} bytes", frame.len());
     }
 
     #[test]
