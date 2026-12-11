@@ -732,11 +732,13 @@ impl EventPlaneTopicBus {
         }
     }
 
+    /// Opens `topic` and returns its publisher with the action that closes the topic. The
+    /// caller decides what the action is tied to: the publisher, or both halves of a channel.
     fn open_topic(
         &self,
         topic: &str,
         on_item: InboundHandler,
-    ) -> Result<ReplicaPublisher, ReplicaBusError> {
+    ) -> Result<(ReplicaPublisher, impl FnOnce() + Send + 'static), ReplicaBusError> {
         validate_topic_name(topic)?;
         let topic_cancel = {
             let mut topics = self.state.topics.lock();
@@ -827,6 +829,10 @@ impl EventPlaneTopicBus {
                     break;
                 }
             }
+            // The publisher is gone, but a subscriber half may still be listening: give up
+            // the outbound side only, and stop the topic when it is closed.
+            async_pub.release_publisher();
+            task_cancel.cancelled().await;
             async_pub.close();
             bus.shutdown_now();
         });
@@ -834,28 +840,27 @@ impl EventPlaneTopicBus {
         let send_cancel = topic_cancel.clone();
         let close_state = Arc::clone(&self.state);
         let close_topic = topic.to_string();
-        Ok(
-            ReplicaPublisher::new_with_reserve(self.replica_id, move |encode| {
-                if send_cancel.is_cancelled() {
-                    return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
+        let publisher = ReplicaPublisher::new_with_reserve(self.replica_id, move |encode| {
+            if send_cancel.is_cancelled() {
+                return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
+            }
+            let permit = outbound_tx.try_reserve().map_err(|err| match err {
+                mpsc::error::TrySendError::Full(()) => {
+                    ReplicaMessageError::Publish(ReplicaPublishError::Full)
                 }
-                let permit = outbound_tx.try_reserve().map_err(|err| match err {
-                    mpsc::error::TrySendError::Full(()) => {
-                        ReplicaMessageError::Publish(ReplicaPublishError::Full)
-                    }
-                    mpsc::error::TrySendError::Closed(()) => {
-                        ReplicaMessageError::Publish(ReplicaPublishError::Closed)
-                    }
-                })?;
-                let payload = encode()?;
-                permit.send(payload);
-                Ok(())
-            })
-            .with_close(move || {
-                topic_cancel.cancel();
-                close_state.topics.lock().remove(&close_topic);
-            }),
-        )
+                mpsc::error::TrySendError::Closed(()) => {
+                    ReplicaMessageError::Publish(ReplicaPublishError::Closed)
+                }
+            })?;
+            let payload = encode()?;
+            permit.send(payload);
+            Ok(())
+        });
+        let close = move || {
+            topic_cancel.cancel();
+            close_state.topics.lock().remove(&close_topic);
+        };
+        Ok((publisher, close))
     }
 }
 
@@ -882,7 +887,8 @@ impl ReplicaBus for EventPlaneTopicBus {
         topic: &str,
         on_item: InboundHandler,
     ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
-        self.open_topic(topic, on_item).map(Some)
+        let (publisher, close) = self.open_topic(topic, on_item)?;
+        Ok(Some(publisher.with_close(close)))
     }
 
     fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
@@ -895,8 +901,10 @@ impl ReplicaBus for EventPlaneTopicBus {
                 record_inbound_drop(&drop_counter, &subject, "pull_channel");
             }
         });
-        let publisher = self.open_topic(topic, handler)?;
-        Ok(ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)))
+        let (publisher, close) = self.open_topic(topic, handler)?;
+        // The topic closes when the last half of the channel goes, so a caller may keep the
+        // subscriber alone.
+        Ok(ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)).with_close(close))
     }
 }
 
@@ -1184,6 +1192,8 @@ mod tests {
                     .expect("topic bus A");
                 let bus_b = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
                     .expect("topic bus B");
+                let bus_c = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
+                    .expect("topic bus C");
 
                 assert!(matches!(
                     bus_a.open_channel("bad topic"),
@@ -1193,6 +1203,9 @@ mod tests {
                 const PLUGIN_TOPIC: &str = "plugin.thunderagent.programs.v1";
                 let (pub_a, mut sub_a) = bus_a.open_channel(PLUGIN_TOPIC).unwrap().split();
                 let (_pub_b, mut sub_b) = bus_b.open_channel(PLUGIN_TOPIC).unwrap().split();
+                // C keeps the subscriber alone: its topic stays open without the publisher.
+                let (pub_c, mut sub_c) = bus_c.open_channel(PLUGIN_TOPIC).unwrap().split();
+                drop(pub_c);
                 assert!(matches!(
                     bus_a.open_channel(PLUGIN_TOPIC),
                     Err(ReplicaBusError::DuplicateTopic(_))
@@ -1224,6 +1237,19 @@ mod tests {
                 .expect("bus B should receive plugin topic frame from bus A");
 
                 assert_eq!(received.payload, Bytes::from_static(b"program-v1"));
+                let received = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let _ = pub_a.try_publish(Bytes::from_static(b"program-v1"));
+                        if let Ok(Some(InboundItem::Message(env))) =
+                            tokio::time::timeout(Duration::from_millis(25), sub_c.recv()).await
+                        {
+                            break env;
+                        }
+                    }
+                })
+                .await
+                .expect("bus C should receive on its subscriber alone");
+                assert_eq!(received.payload, Bytes::from_static(b"program-v1"));
                 assert!(
                     tokio::time::timeout(Duration::from_millis(100), sub_a.recv())
                         .await
@@ -1232,6 +1258,7 @@ mod tests {
 
                 bus_a.shutdown_now();
                 bus_b.shutdown_now();
+                bus_c.shutdown_now();
             },
         )
         .await;
