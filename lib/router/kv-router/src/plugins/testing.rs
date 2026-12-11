@@ -533,11 +533,14 @@ pub fn classify<C: RequestClassifier + ?Sized>(
 /// hands them over on its reader task. Two plugins replicate when the test moves the frames:
 /// `peer_bus.deliver(bus.take_frames())`.
 ///
-/// It serves the inline open only, which is the one `StateSyncHandle::open` takes when a bus
-/// offers it; `InMemoryReplicaCluster` covers the channel path. It holds one topic at a
-/// time: a second inline open, on any topic, fails with `DuplicateTopic` until the plugin
-/// closes the first, which frees the topic and drops the plugin's handler, as on the host's
-/// bus.
+/// A `BatchedStateSyncHandle` publishes from its batcher task when a batch window ends, so a
+/// test lets that window pass before it takes the frames.
+///
+/// It serves the inline open only, which is the one `StateSyncHandle::open` and
+/// `BatchedStateSyncHandle::open` take when a bus offers it; `InMemoryReplicaCluster` covers
+/// the channel path. It holds one topic at a time: a second inline open, on any topic, fails
+/// with `DuplicateTopic` until the plugin closes the first, which frees the topic and drops
+/// the plugin's handler, as on the host's bus.
 ///
 /// This follows the experimental replica state sync, and can change with it in any release.
 pub struct InlineReplicaBus {

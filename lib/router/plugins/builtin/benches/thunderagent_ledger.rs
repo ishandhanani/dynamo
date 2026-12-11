@@ -17,16 +17,21 @@
 //!   room under the resume ceiling that fits none of them, so resume has nothing to do.
 //!
 //! The cases above build the classifier without a replica bus, so the ledger does not
-//! replicate. These attach one, as a router with replica sync on does:
+//! replicate. These attach one, as a router with replica sync on does. A replicating ledger
+//! queues a record for each program change, and a batcher task sends the records of one batch
+//! window as one frame. These cases time full frames, as under load: 128 turns queue the 256
+//! records of one frame. At a low rate a frame carries a turn's one or two records instead.
 //!
-//! - `turn_synced`, `turn_with_paused_synced`: the same turns on a ledger that replicates. Each
-//!   turn also marks its program, drains it, and encodes and publishes two frames.
-//! - `peer_turn`: what a peer router pays for that turn: it decodes and applies the two
-//!   frames to its own copy of the program.
-//! - `peer_turn_then_recheck_1000_held`: the same, followed by the gate wake over 1,000 held
-//!   lanes, which is cheap only while the applied records leave the cached room valid.
-//! - `peer_turn_30000_tombstones` (10,000 programs): `peer_turn` on a peer that also holds the
-//!   tombstones of 30,000 ended sessions.
+//! - `128_turns_synced`, `128_turns_with_paused_synced`: 128 of the same turns on a ledger
+//!   that replicates, and the batcher's work for them. Each turn also marks its program,
+//!   drains it, and queues two records; the batcher then encodes the frame and hands it to
+//!   the bus.
+//! - `peer_128_turns`: what a peer router pays for those turns: it decodes the frame and
+//!   applies its 256 records to its own copies of the programs.
+//! - `peer_128_turns_then_recheck_1000_held`: the same, followed by the gate wake over 1,000
+//!   held lanes, which is cheap only while the applied records leave the cached room valid.
+//! - `peer_128_turns_30000_tombstones` (10,000 programs): `peer_128_turns` on a peer that
+//!   also holds the tombstones of 30,000 ended sessions.
 //!
 //! Groups run at 4 workers, and a 1,024-program group at 64, since a check for a new or
 //! paused program sizes room across ranks.
@@ -48,6 +53,8 @@ const BLOCK_SIZE: u32 = 64;
 const ISL: usize = 1_000;
 const HELD: usize = 1_000;
 const RETENTION: Duration = Duration::from_secs(3_600);
+/// The turns whose records fill one frame: a turn is two records, a frame holds 256.
+const FRAME_TURNS: usize = 128;
 
 fn worker(index: u64) -> WorkerWithDpRank {
     WorkerWithDpRank::new(index, 0)
@@ -299,6 +306,44 @@ impl Ledger {
         self.bus.as_ref().expect("a synced ledger").take_frames()
     }
 
+    /// Runs the batcher once: it sends every full frame the queued records make. The
+    /// batcher is a task on this ledger's runtime, so it runs only when the bench lets it.
+    fn send_full_frames(&self) {
+        self.runtime.block_on(tokio::task::yield_now());
+    }
+
+    /// Runs the batcher until it has sent everything queued, the last partial frame
+    /// included, which waits for its batch window; returns what it sent, in order.
+    fn drain_frames(&self) -> Vec<ReplicaFrames> {
+        let mut drained = Vec::new();
+        let mut quiet_rounds = 0;
+        // One quiet round is not proof: the batcher's window can end in the same timer pass
+        // as the round's sleep, which leaves its last frame unsent when the sleep returns.
+        while quiet_rounds < 2 {
+            self.runtime.block_on(async {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                // The batcher that the timers just woke runs before the frames are taken.
+                tokio::task::yield_now().await;
+            });
+            let frames = self.take_frames();
+            if frames.is_empty() {
+                quiet_rounds += 1;
+            } else {
+                quiet_rounds = 0;
+                drained.push(frames);
+            }
+        }
+        drained
+    }
+
+    /// Runs `FRAME_TURNS` turns, starting after `cursor`, over the first `programs` programs.
+    fn frame_of_turns(&mut self, cursor: &mut usize, programs: usize) {
+        for _ in 0..FRAME_TURNS {
+            *cursor = (*cursor + 1) % programs;
+            self.turn(*cursor);
+        }
+    }
+
     /// Applies a peer's frames to this ledger.
     fn apply_frames(&self, frames: ReplicaFrames) {
         self.bus.as_ref().expect("a synced ledger").deliver(frames);
@@ -342,6 +387,26 @@ impl Ledger {
     }
 }
 
+/// How many records `frames` carry: each frame is a msgpack array of records.
+fn record_count(frames: &ReplicaFrames) -> usize {
+    frames
+        .iter()
+        .map(|frame| match frame[0] {
+            short @ 0x90..=0x9f => usize::from(short & 0x0f),
+            0xdc => usize::from(u16::from_be_bytes([frame[1], frame[2]])),
+            other => panic!("a frame of up to 256 records is a short array, not {other:#x}"),
+        })
+        .sum()
+}
+
+/// `frames` once checked to be the one full frame that `FRAME_TURNS` turns queue. Anything
+/// less would have the peer cases time fewer records than they report.
+fn full_frame(frames: ReplicaFrames) -> ReplicaFrames {
+    assert_eq!(frames.len(), 1, "the batcher sends a full frame at once");
+    assert_eq!(record_count(&frames), 2 * FRAME_TURNS);
+    frames
+}
+
 /// Two routers that replicate: `local` runs the turns and `peer` applies what it publishes.
 struct Pair {
     local: Ledger,
@@ -358,14 +423,27 @@ impl Pair {
             Fill::Exact,
             Some(InlineReplicaBus::new(2)),
         );
-        peer.apply_frames(local.take_frames());
+        let mut records = 0;
+        for frames in local.drain_frames() {
+            records += record_count(&frames);
+            peer.apply_frames(frames);
+        }
+        // A turn is two records, its dispatch and its completion. A drain that stopped
+        // early would leave the peer short of programs and the cases below timing less.
+        assert_eq!(
+            records,
+            2 * programs,
+            "every queued record reaches the peer"
+        );
         peer.hold_new_sessions(programs, Fill::Exact);
         // A session that runs one turn and then its last leaves a tombstone on both.
         let first = programs + HELD;
         for index in first..first + ended {
             local.turn(index);
             local.last_turn(index);
-            peer.apply_frames(local.take_frames());
+        }
+        for frames in local.drain_frames() {
+            peer.apply_frames(frames);
         }
         Self { local, peer }
     }
@@ -470,45 +548,43 @@ fn bench(c: &mut Criterion) {
             )
         });
 
+        group.throughput(Throughput::Elements(FRAME_TURNS as u64));
         for (name, fill) in [
-            ("turn_synced", Fill::Exact),
-            ("turn_with_paused_synced", Fill::OverThreshold),
+            ("128_turns_synced", Fill::Exact),
+            ("128_turns_with_paused_synced", Fill::OverThreshold),
         ] {
             let mut synced = Ledger::synced(programs, workers, fill);
-            let bus = synced.bus.clone().expect("a synced ledger");
+            // The frames of the turns that filled the ledger are not part of the case.
+            synced.drain_frames();
             let mut cursor = 0usize;
             group.bench_function(name, |b| {
-                b.iter_batched(
-                    || {
-                        // The bus keeps what the turn publishes; drop the last turn's frames.
-                        bus.take_frames();
-                        cursor = (cursor + 1) % programs;
-                        cursor
-                    },
-                    |index| synced.turn(index),
-                    BatchSize::PerIteration,
-                )
+                b.iter(|| {
+                    synced.frame_of_turns(&mut cursor, programs);
+                    synced.send_full_frames();
+                    synced.take_frames()
+                })
             });
         }
 
         let Pair { mut local, peer } = Pair::new(programs, workers, 0);
         let mut cursor = 0usize;
-        let mut turn_frames = || {
-            cursor = (cursor + 1) % programs;
-            local.turn(cursor);
-            local.take_frames()
+        // The frame a peer receives for `FRAME_TURNS` turns on `local`.
+        let mut frame = || {
+            local.frame_of_turns(&mut cursor, programs);
+            local.send_full_frames();
+            full_frame(local.take_frames())
         };
-        group.bench_function("peer_turn", |b| {
+        group.bench_function("peer_128_turns", |b| {
             b.iter_batched(
-                &mut turn_frames,
+                &mut frame,
                 |frames| peer.apply_frames(frames),
                 BatchSize::PerIteration,
             )
         });
         group.throughput(Throughput::Elements(HELD as u64));
-        group.bench_function("peer_turn_then_recheck_1000_held", |b| {
+        group.bench_function("peer_128_turns_then_recheck_1000_held", |b| {
             b.iter_batched(
-                &mut turn_frames,
+                &mut frame,
                 |frames| {
                     peer.apply_frames(frames);
                     for index in 0..HELD {
@@ -518,23 +594,24 @@ fn bench(c: &mut Criterion) {
                 BatchSize::PerIteration,
             )
         });
-        group.throughput(Throughput::Elements(1));
 
         if programs == 10_000 {
             let Pair { mut local, peer } = Pair::new(programs, workers, 30_000);
             let mut cursor = 0usize;
-            group.bench_function("peer_turn_30000_tombstones", |b| {
+            group.throughput(Throughput::Elements(FRAME_TURNS as u64));
+            group.bench_function("peer_128_turns_30000_tombstones", |b| {
                 b.iter_batched(
                     || {
-                        cursor = (cursor + 1) % programs;
-                        local.turn(cursor);
-                        local.take_frames()
+                        local.frame_of_turns(&mut cursor, programs);
+                        local.send_full_frames();
+                        full_frame(local.take_frames())
                     },
                     |frames| peer.apply_frames(frames),
                     BatchSize::PerIteration,
                 )
             });
         }
+        group.throughput(Throughput::Elements(1));
         group.finish();
     }
 }

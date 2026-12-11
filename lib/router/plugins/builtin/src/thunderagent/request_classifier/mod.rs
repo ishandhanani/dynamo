@@ -23,7 +23,7 @@ use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
 };
 use dynamo_kv_router::plugins::experimental::state_sync::{
-    ReplicaBus, StateSyncEvent, StateSyncHandle,
+    BatchPolicy, BatchedStateSyncEvent, BatchedStateSyncHandle, ReplicaBus, encode_msgpack_into,
 };
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
@@ -34,10 +34,24 @@ use super::{ConfigError, ThunderAgentConfig};
 
 const THUNDERAGENT_PROGRAMS_SUBJECT: &str = "plugin.thunderagent.programs.v1";
 
-/// The most program records one frame carries. One ledger event usually changes one program;
-/// a pause pass over a full rank changes hundreds, and a frame has to stay well under a
-/// brokered transport's message limit.
+/// The most program records one frame carries: a frame has to stay well under a brokered
+/// transport's message limit.
 const MAX_RECORDS_PER_FRAME: usize = 256;
+
+/// How long a program record waits for others to share its frame. A frame costs both routers
+/// a chain of thread wakes, far more than the records in it, so the records of one window
+/// travel together and a router sends at most one frame per window whatever its request
+/// rate. The active-sequence sync under the same flag batches the same way.
+const SYNC_BATCH_WINDOW: Duration = Duration::from_millis(1);
+
+/// The shortest queue of records waiting for a frame. One ledger event can change every
+/// program on a rank, so the queue is as long as the program limit when that is longer.
+const MIN_SYNC_QUEUE: usize = 4_096;
+/// The longest that queue is allowed to be, whatever the program limit.
+const MAX_SYNC_QUEUE: usize = 1 << 20;
+
+/// Queues program records and sends those of one batch window as one frame.
+type ProgramSync = BatchedStateSyncHandle<ProgramWireEvent, Vec<ProgramWireEvent>>;
 
 /// How long one capacity snapshot serves gate checks before it is rebuilt from the host's
 /// worker view. Checks run once per queue head per dispatch pass; rebuilding per check would
@@ -109,22 +123,22 @@ struct Inner {
     capacity_provider: Arc<dyn WorkerCapacityProvider>,
     capacity_cache: Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>,
     recheck: OnceLock<DispatchRecheck>,
-    /// A frame is the program records of one ledger event.
-    sync: OnceLock<StateSyncHandle<Vec<ProgramWireEvent>>>,
+    /// A frame is the program records of one batch window.
+    sync: OnceLock<ProgramSync>,
     /// Gaps seen in the peers' frame sequences.
     sync_gaps: AtomicU64,
 }
 
 impl Inner {
-    /// Sends the programs one ledger event changed to the peers as one frame, so a peer
-    /// decodes, locks its ledger, and wakes its queue once for the event, not once per
-    /// program.
+    /// Queues the programs a ledger event changed for the peers. Nothing is encoded or sent
+    /// here: the handle's batcher sends the records of one window as one frame, so a peer
+    /// decodes, locks its ledger, and wakes its queue once per frame, not once per program.
     fn flush_sync(&self, events: Vec<ProgramWireEvent>) {
         let Some(sync) = self.sync.get() else {
             return;
         };
-        for frame in events.chunks(MAX_RECORDS_PER_FRAME) {
-            if let Err(error) = sync.try_emit_ref(&frame) {
+        for event in events {
+            if let Err(error) = sync.try_enqueue(event) {
                 tracing::trace!(
                     target: "thunderagent",
                     %error,
@@ -134,9 +148,9 @@ impl Inner {
         }
     }
 
-    fn apply_remote_event(&self, event: StateSyncEvent<Vec<ProgramWireEvent>>) {
+    fn apply_remote_event(&self, event: BatchedStateSyncEvent<Vec<ProgramWireEvent>>) {
         let changed = match event {
-            StateSyncEvent::Delta { item: records, .. } => {
+            BatchedStateSyncEvent::Batch { batch: records, .. } => {
                 let now = Instant::now();
                 let mut state = self.state.lock();
                 // Every record is applied, so this is not `any`, which stops at the first wake.
@@ -146,7 +160,9 @@ impl Inner {
                 }
                 wake
             }
-            StateSyncEvent::SequenceGap { source_id, missing } => {
+            // The handle has counted and logged the frame it could not decode.
+            BatchedStateSyncEvent::DecodeError { .. } => false,
+            BatchedStateSyncEvent::SequenceGap { source_id, missing } => {
                 // Reported on the transport's reader task, once per gap: under sustained loss
                 // that is every frame, so it is logged at powers of two like the drops.
                 let gaps = self.sync_gaps.fetch_add(1, Ordering::Relaxed) + 1;
@@ -263,11 +279,25 @@ impl ThunderAgentClassifier {
         });
         if let Some(bus) = replica_bus {
             let weak = Arc::downgrade(&inner);
-            match StateSyncHandle::open(bus.as_ref(), THUNDERAGENT_PROGRAMS_SUBJECT, move |event| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.apply_remote_event(event);
-                }
-            }) {
+            let policy = BatchPolicy::new(
+                MAX_RECORDS_PER_FRAME,
+                SYNC_BATCH_WINDOW,
+                max_tracked_requests.clamp(MIN_SYNC_QUEUE, MAX_SYNC_QUEUE),
+            );
+            match ProgramSync::open(
+                bus.as_ref(),
+                THUNDERAGENT_PROGRAMS_SUBJECT,
+                policy,
+                true,
+                |records: &[ProgramWireEvent], frame: &mut Vec<u8>| {
+                    encode_msgpack_into(frame, &records)
+                },
+                move |event| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.apply_remote_event(event);
+                    }
+                },
+            ) {
                 Ok(handle) => {
                     let _ = inner.sync.set(handle);
                 }
@@ -439,8 +469,10 @@ mod tests {
         (InlineReplicaBus::new(1), InlineReplicaBus::new(2))
     }
 
-    /// Hands the frames `from` has published to the classifier on `to`; returns how many.
-    fn replicate(from: &InlineReplicaBus, to: &InlineReplicaBus) -> usize {
+    /// Lets `from`'s batch window pass, then hands the frames it has published to the
+    /// classifier on `to`; returns how many frames.
+    async fn replicate(from: &InlineReplicaBus, to: &InlineReplicaBus) -> usize {
+        tokio::time::sleep(SYNC_BATCH_WINDOW * 2).await;
         let frames = from.take_frames();
         let count = frames.len();
         to.deliver(frames);
@@ -681,7 +713,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_short_retention_expiry_found_by_a_check_reaches_the_peer_at_once() {
+    async fn a_short_retention_expiry_found_by_a_check_reaches_the_peer_without_another_turn() {
         let (bus_a, bus_b) = bus_pair();
         let config = ThunderAgentConfig {
             session_retention_seconds: 30.0,
@@ -708,7 +740,7 @@ mod tests {
         gate_a.dispatched(&head("a1", &session_a, 200), Some(worker));
         complete_turn(&mut router_a, "a1", worker, 200).await;
         reply.record_single_choice_stop();
-        replicate(&bus_a, &bus_b);
+        replicate(&bus_a, &bus_b).await;
         assert!(router_b.inner.state.lock().programs.contains_key("a"));
 
         // At the short deadline, all that happens on router A is a gate check of a waiting
@@ -717,12 +749,12 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         gate_a.check(&head("b1", &session_b, 100));
         assert!(!router_a.inner.state.lock().programs.contains_key("a"));
-        assert_eq!(replicate(&bus_a, &bus_b), 1);
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
         assert!(!router_b.inner.state.lock().programs.contains_key("a"));
     }
 
-    #[tokio::test]
-    async fn a_turns_frames_fit_the_first_encode_buffer() {
+    #[tokio::test(start_paused = true)]
+    async fn a_program_record_stays_small_on_the_wire() {
         // The values at their widest: 64-bit ids, a UUID session id, a six-figure context.
         let bus = InlineReplicaBus::new(u64::MAX);
         let mut router = synced_classifier(config(), &[(u64::MAX, 1_000_000)], Arc::clone(&bus));
@@ -732,20 +764,20 @@ mod tests {
             None,
             None,
         );
-        let worker = dispatch_turn(&mut router, "r1", &session, 120_000).await;
-        complete_turn(&mut router, "r1", worker, 120_000).await;
+        dispatch_turn(&mut router, "r1", &session, 120_000).await;
+        tokio::time::sleep(SYNC_BATCH_WINDOW * 2).await;
 
-        // A turn is two frames, and the handle starts each encode with 128 bytes: a longer
-        // frame grows the buffer on the way.
+        // A dispatch is one record, and a record goes to every peer on every program change:
+        // its keys are one letter each to keep it near a hundred bytes.
         let frames = bus.take_frames();
-        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.len(), 1);
         for frame in frames.iter() {
             assert!(frame.len() <= 128, "frame is {} bytes", frame.len());
         }
     }
 
-    #[tokio::test]
-    async fn one_ledger_event_reaches_the_peer_as_one_frame() {
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_on_one_router_reaches_its_peer() {
         let (bus_a, bus_b) = bus_pair();
         let config = ThunderAgentConfig {
             pause_threshold: 0.9,
@@ -761,15 +793,40 @@ mod tests {
         let worker = dispatch_turn(&mut router_a, "a1", &session_a, 400).await;
         complete_turn(&mut router_a, "a1", worker, 400).await;
         let worker = dispatch_turn(&mut router_a, "b1", &session_b, 300).await;
-        replicate(&bus_a, &bus_b);
+        replicate(&bus_a, &bus_b).await;
 
         // b ends at 500 tokens, which takes the rank past its pause threshold and pauses a:
-        // two programs change in one ledger event, and the peer gets both in one frame.
+        // one ledger event changes two programs, and the peer applies both.
         complete_turn(&mut router_a, "b1", worker, 500).await;
-        assert_eq!(replicate(&bus_a, &bus_b), 1);
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
         let state_b = router_b.inner.state.lock();
         assert_eq!(state_b.programs["a"].lifecycle, ProgramLifecycle::Paused);
         assert_eq!(state_b.programs["b"].lifecycle, ProgramLifecycle::Active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_records_of_one_batch_window_share_a_frame() {
+        let (bus_a, bus_b) = bus_pair();
+        let mut router_a = synced_classifier(config(), &[(1, 1_000)], Arc::clone(&bus_a));
+        let router_b = synced_classifier(config(), &[(1, 1_000)], Arc::clone(&bus_b));
+        let session_a = SessionContext::new("a".into(), None, None, None);
+        let session_b = SessionContext::new("b".into(), None, None, None);
+
+        // Three ledger events in one batch window: a's dispatch and completion, and b's
+        // dispatch. The peer gets one frame and applies every record in it.
+        let worker = dispatch_turn(&mut router_a, "a1", &session_a, 200).await;
+        complete_turn(&mut router_a, "a1", worker, 250).await;
+        let worker = dispatch_turn(&mut router_a, "b1", &session_b, 300).await;
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
+        {
+            let state_b = router_b.inner.state.lock();
+            assert!(state_b.programs.contains_key("a"));
+            assert!(state_b.programs.contains_key("b"));
+        }
+
+        // An event after the window goes in a frame of its own.
+        complete_turn(&mut router_a, "b1", worker, 350).await;
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
     }
 
     #[tokio::test]
