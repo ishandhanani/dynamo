@@ -177,6 +177,10 @@ pub(crate) struct RequestState {
     /// request aborts without completing.
     prior_program: Option<Program>,
     began_program: bool,
+    /// A peer's newer record for the session was applied while this turn was in flight. The
+    /// program is the peer's from then on, so an abort leaves it as the peer reported it
+    /// instead of putting `prior_program` back over it.
+    superseded: bool,
 }
 
 pub(crate) struct RequestRegistration {
@@ -452,7 +456,17 @@ impl State {
                 }
                 let assigned_worker = assigned_worker
                     .map(|(worker_id, dp_rank)| WorkerWithDpRank::new(worker_id, dp_rank));
-                let local_turn = self.in_flight.contains_key(&session_id);
+                // The session's turn in flight here, if it has one, was dispatched on an older
+                // view of the session than this record.
+                let local_turn = match self.in_flight.get(&session_id) {
+                    Some(request_id) => {
+                        if let Some(request) = self.requests.get_mut(request_id) {
+                            request.superseded = true;
+                        }
+                        true
+                    }
+                    None => false,
+                };
                 let acting_since = acting_age_ms
                     .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now));
                 let peer_turn_since =
@@ -542,6 +556,7 @@ impl State {
                 registered_at: now,
                 prior_program: None,
                 began_program: false,
+                superseded: false,
             },
         );
         Ok(())
@@ -846,9 +861,24 @@ impl State {
             if pause {
                 self.pause_acting(&session_id);
             }
+        } else if request.superseded {
+            // The peer's record stands, and nothing is announced: only this router's view of
+            // the aborted turn goes. A turn the record reported in flight on the peer is
+            // timed from now, as it was not while this router's own turn ran.
+            self.update_program_inner(&session_id, false, |program| {
+                program.request_progress = None;
+                if program.status == ProgramStatus::Reasoning {
+                    program.peer_turn_since = Some(now);
+                }
+            });
         } else if request.began_program {
             match request.prior_program {
-                Some(prior) => self.replace_program(session_id.clone(), prior),
+                // Nothing here removes a session with a turn in flight, so a program that is
+                // gone ended on a peer during the turn. It stays ended.
+                Some(prior) if self.programs.contains_key(&session_id) => {
+                    self.replace_program(session_id.clone(), prior)
+                }
+                Some(_) => {}
                 None => {
                     self.remove_program(&session_id);
                 }
@@ -2605,6 +2635,78 @@ mod tests {
         assert!(!state.programs["a"].marked_for_pause);
         assert_eq!(state.programs["a"].status, ProgramStatus::Acting);
         assert_eq!(state.programs["a"].token_total, 950);
+    }
+
+    #[test]
+    fn an_aborted_turn_leaves_a_newer_peer_record_as_the_peer_reported_it() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            ..config()
+        });
+        let caps = capacities(&[(1, 10_000)]);
+        let now = Instant::now();
+        // Dispatches a turn, then applies the record a peer wrote after this router's own.
+        let cross = |state: &mut State, request_id: &str, peer: fn(u64) -> ProgramWireEvent| {
+            state.dispatched(request_id, Some(worker(1)), &caps, now);
+            let own = state.drain_sync_events(now).pop().unwrap();
+            let record = peer(own.version.sequence + 1);
+            let version = record.version;
+            state.apply_remote_event(record, now);
+            version
+        };
+        let abort = |state: &mut State, request_id: &str| {
+            state.on_event(
+                ClassifyEvent::Aborted {
+                    request_id: request_id.into(),
+                    worker: Some(worker(1)),
+                    error: None,
+                },
+                &caps,
+                now,
+            );
+        };
+
+        // A session this router holds: the abort does not put back its state from before the
+        // turn, which the peer's record is newer than, and announces nothing.
+        register(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 250, &caps, now);
+        register(&mut state, "a2", "a", 300, now);
+        let peer_version = cross(&mut state, "a2", |sequence| {
+            live("a", sequence, ProgramStatus::Acting, Some(worker(1)), 400)
+        });
+        abort(&mut state, "a2");
+        assert_eq!(state.programs["a"].token_total, 400);
+        assert_eq!(state.programs["a"].version, peer_version);
+        assert!(state.programs["a"].request_progress.is_none());
+        assert!(state.drain_sync_events(now).is_empty());
+
+        // A session this router first saw with this turn: the abort does not end it for the
+        // fleet. The peer reported a turn of its own in flight, which is timed from the abort.
+        register(&mut state, "b1", "b", 100, now);
+        cross(&mut state, "b1", |sequence| {
+            live(
+                "b",
+                sequence,
+                ProgramStatus::Reasoning,
+                Some(worker(1)),
+                500,
+            )
+        });
+        abort(&mut state, "b1");
+        assert_eq!(state.programs["b"].token_total, 500);
+        assert_eq!(state.programs["b"].peer_turn_since, Some(now));
+        assert!(state.drain_sync_events(now).is_empty());
+
+        // A session a peer ended during the turn: the abort does not start it again.
+        register(&mut state, "c1", "c", 200, now);
+        state.dispatched("c1", Some(worker(1)), &caps, now);
+        complete(&mut state, "c1", worker(1), 250, &caps, now);
+        register(&mut state, "c2", "c", 300, now);
+        cross(&mut state, "c2", |sequence| tombstone("c", sequence));
+        abort(&mut state, "c2");
+        assert!(!state.programs.contains_key("c"));
+        assert!(state.drain_sync_events(now).is_empty());
     }
 
     #[test]
