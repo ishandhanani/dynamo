@@ -685,6 +685,12 @@ impl State {
         let prior = if session_final {
             let prior = self.remove_program(&session_id);
             freed = prior.is_some();
+            if prior.is_none() {
+                // A session this router does not hold may still be live on a peer, whose
+                // record of it has not arrived or was lost. Its end is announced all the
+                // same, and the tombstone turns that record away if it comes late.
+                self.mark_dirty(&session_id);
+            }
             prior
         } else {
             let prior = self.programs.get(&session_id).cloned();
@@ -2479,6 +2485,39 @@ mod tests {
         kept.sort_unstable();
         assert_eq!(kept, ["d", "e"]);
         assert_eq!(state.tombstone_expiry.len(), 2);
+    }
+
+    #[test]
+    fn a_final_turn_ends_a_session_this_router_does_not_hold() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // The session's earlier turn ran on a peer, and that peer's record has not arrived
+        // when its final turn is dispatched here.
+        state
+            .register(
+                RequestRegistration::new("a2".into(), "a".into(), 100, request_progress(100), true),
+                now,
+            )
+            .unwrap();
+        assert_eq!(state.check("a2", &caps, now), go(None));
+        state.dispatched("a2", None, &caps, now);
+        let events = state.drain_sync_events(now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id, "a");
+        assert_eq!(events[0].state, ProgramWireState::Tombstone);
+
+        // The peer's record of the earlier turn arrives late and does not start the session
+        // again here.
+        state.apply_remote_event(
+            live("a", 1, ProgramStatus::Acting, Some(worker(1)), 200),
+            now,
+        );
+        assert!(!state.programs.contains_key("a"));
+
+        // The turn's end has nothing more to announce.
+        complete(&mut state, "a2", worker(1), 120, &caps, now);
+        assert!(state.drain_sync_events(now).is_empty());
     }
 
     #[test]
