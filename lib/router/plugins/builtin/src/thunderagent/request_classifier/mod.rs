@@ -43,6 +43,13 @@ const MAX_RECORDS_PER_FRAME: usize = 256;
 /// travel together: a frame leaves when its window ends, or sooner once
 /// `MAX_RECORDS_PER_FRAME` records have queued, as one pause pass over a full rank queues
 /// them. The active-sequence sync under the same flag batches the same way.
+///
+/// The window is a ceiling on the frames a steady load sends, 1,000 a second, short of
+/// frames that fill early, and it delays a record by up to its length. Longer windows were
+/// measured before this one was kept. A frame sent after a longer gap costs more CPU,
+/// because the threads on its path have gone idle, so on bare metal 5 ms saved nothing
+/// consistent per record and 10 ms about half. The paced cases of the `topic_bus` bench in
+/// `dynamo-state-sync` compare the three.
 const SYNC_BATCH_WINDOW: Duration = Duration::from_millis(1);
 
 /// The shortest queue of records waiting for a frame. One ledger event can change every
