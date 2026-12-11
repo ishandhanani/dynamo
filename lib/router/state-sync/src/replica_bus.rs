@@ -966,6 +966,27 @@ mod tests {
         .unwrap_or_else(|_| panic!("`{topic}` should have {expected} publishers in discovery"));
     }
 
+    /// Publishes `payload` until `subscriber` receives a frame, and returns that frame's payload.
+    /// One publish is not enough: a frame sent before the peer has connected is lost.
+    async fn publish_until_received(
+        publisher: &ReplicaPublisher,
+        subscriber: &mut ReplicaSubscriber,
+        payload: &'static [u8],
+    ) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let _ = publisher.try_publish(Bytes::from_static(payload));
+                if let Ok(Some(InboundItem::Message(env))) =
+                    tokio::time::timeout(Duration::from_millis(25), subscriber.recv()).await
+                {
+                    break env.payload;
+                }
+            }
+        })
+        .await
+        .expect("the subscriber should receive a published frame")
+    }
+
     #[test]
     fn direct_sync_is_selected_only_for_unbrokered_zmq() {
         assert!(should_use_direct_sync(EventTransportKind::Zmq, true));
@@ -1181,19 +1202,8 @@ mod tests {
 
                 // The third attempt starts the transport.
                 let (_pub_a, mut sub_a) = channel.split();
-                let received = tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        let _ = pub_b.try_publish(Bytes::from_static(b"after-retry"));
-                        if let Ok(Some(InboundItem::Message(env))) =
-                            tokio::time::timeout(Duration::from_millis(25), sub_a.recv()).await
-                        {
-                            break env;
-                        }
-                    }
-                })
-                .await
-                .expect("bus A should receive once its topic has started");
-                assert_eq!(received.payload, Bytes::from_static(b"after-retry"));
+                let received = publish_until_received(&pub_b, &mut sub_a, b"after-retry").await;
+                assert_eq!(received, Bytes::from_static(b"after-retry"));
 
                 bus_a.shutdown_now();
                 bus_b.shutdown_now();
@@ -1250,49 +1260,16 @@ mod tests {
                 // A and B publish; C gave its publisher up with the half it dropped.
                 wait_for_publishers(&drt, &endpoint, PLUGIN_TOPIC, 2).await;
 
-                let received = tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        let _ = pub_a.try_publish(Bytes::from_static(b"program-v1"));
-                        if let Ok(Some(InboundItem::Message(env))) =
-                            tokio::time::timeout(Duration::from_millis(25), sub_b.recv()).await
-                        {
-                            break env;
-                        }
-                    }
-                })
-                .await
-                .expect("bus B should receive plugin topic frame from bus A");
-
-                assert_eq!(received.payload, Bytes::from_static(b"program-v1"));
-                let received = tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        let _ = pub_a.try_publish(Bytes::from_static(b"program-v1"));
-                        if let Ok(Some(InboundItem::Message(env))) =
-                            tokio::time::timeout(Duration::from_millis(25), sub_c.recv()).await
-                        {
-                            break env;
-                        }
-                    }
-                })
-                .await
-                .expect("bus C should receive on its subscriber alone");
-                assert_eq!(received.payload, Bytes::from_static(b"program-v1"));
+                let received = publish_until_received(&pub_a, &mut sub_b, b"program-v1").await;
+                assert_eq!(received, Bytes::from_static(b"program-v1"));
+                // C receives on its subscriber alone.
+                let received = publish_until_received(&pub_a, &mut sub_c, b"program-v1").await;
+                assert_eq!(received, Bytes::from_static(b"program-v1"));
 
                 // A is not sent its own frames: the first thing its subscriber sees is B's
                 // frame, though A's own were all published before it.
-                let received = tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        let _ = pub_b.try_publish(Bytes::from_static(b"from-b"));
-                        if let Ok(Some(InboundItem::Message(env))) =
-                            tokio::time::timeout(Duration::from_millis(25), sub_a.recv()).await
-                        {
-                            break env;
-                        }
-                    }
-                })
-                .await
-                .expect("bus A should receive bus B's frame");
-                assert_eq!(received.payload, Bytes::from_static(b"from-b"));
+                let received = publish_until_received(&pub_b, &mut sub_a, b"from-b").await;
+                assert_eq!(received, Bytes::from_static(b"from-b"));
 
                 // Closing a topic takes its publisher out of discovery and frees the name on
                 // that bus, so the topic can be opened again.
