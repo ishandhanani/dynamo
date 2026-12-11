@@ -326,34 +326,35 @@ impl State {
     }
 
     pub(crate) fn drain_sync_events(&mut self, now: Instant) -> Vec<ProgramWireEvent> {
-        if !self.sync_enabled || self.dirty_programs.is_empty() {
+        // Nothing is marked while sync is off.
+        if self.dirty_programs.is_empty() {
             return Vec::new();
         }
         self.expire_tombstones(now);
-        let dirty: Vec<String> = self.dirty_programs.drain().collect();
-        dirty
-            .into_iter()
-            .map(|session_id| {
-                let version = self.next_version();
-                if let Some(program) = self.programs.get_mut(&session_id) {
+        // Taken and put back, so the set keeps its capacity across drains.
+        let mut dirty = std::mem::take(&mut self.dirty_programs);
+        let mut events = Vec::with_capacity(dirty.len());
+        for session_id in dirty.drain() {
+            let version = self.next_version();
+            let state = match self.programs.get_mut(&session_id) {
+                Some(program) => {
                     program.version = version;
                     self.tombstones.remove(&session_id);
-                    let state = program.to_wire_state(now);
-                    ProgramWireEvent {
-                        session_id,
-                        version,
-                        state,
-                    }
-                } else {
-                    self.record_tombstone(session_id.clone(), version, now);
-                    ProgramWireEvent {
-                        session_id,
-                        version,
-                        state: ProgramWireState::Tombstone,
-                    }
+                    program.to_wire_state(now)
                 }
-            })
-            .collect()
+                None => {
+                    self.record_tombstone(session_id.clone(), version, now);
+                    ProgramWireState::Tombstone
+                }
+            };
+            events.push(ProgramWireEvent {
+                session_id,
+                version,
+                state,
+            });
+        }
+        self.dirty_programs = dirty;
+        events
     }
 
     /// Applies a peer's record when it is newer than what this router holds for the session.
@@ -1037,10 +1038,18 @@ impl State {
         } else if !self.paused_programs.contains(session_id) {
             self.paused_programs.insert(session_id.to_owned());
         }
-        if announce && self.sync_enabled {
-            self.dirty_programs.insert(session_id.to_owned());
+        if announce {
+            self.mark_dirty(session_id);
         }
         Some(result)
+    }
+
+    /// Queues `session_id`'s program, or its removal, for the peer routers. A program that
+    /// changes several times before the drain is sent once, and its key is copied once.
+    fn mark_dirty(&mut self, session_id: &str) {
+        if self.sync_enabled && !self.dirty_programs.contains(session_id) {
+            self.dirty_programs.insert(session_id.to_owned());
+        }
     }
 
     fn index(&mut self, worker: Option<WorkerWithDpRank>, session_id: &str) {
@@ -1076,14 +1085,14 @@ impl State {
         debug_assert!(!self.programs.contains_key(&session_id));
         self.marked_for_pause += usize::from(program.marked_for_pause);
         self.index(indexed, &session_id);
-        self.programs.insert(session_id.clone(), program);
-        self.add_charge(charge);
+        if mark_dirty {
+            self.mark_dirty(&session_id);
+        }
         if paused {
             self.paused_programs.insert(session_id.clone());
         }
-        if mark_dirty && self.sync_enabled {
-            self.dirty_programs.insert(session_id);
-        }
+        self.programs.insert(session_id, program);
+        self.add_charge(charge);
     }
 
     fn remove_program(&mut self, session_id: &str) -> Option<Program> {
@@ -1097,8 +1106,8 @@ impl State {
         self.subtract_charge(charge);
         self.unindex(indexed_worker(&program), session_id);
         self.paused_programs.remove(session_id);
-        if mark_dirty && self.sync_enabled {
-            self.dirty_programs.insert(session_id.to_owned());
+        if mark_dirty {
+            self.mark_dirty(session_id);
         }
         Some(program)
     }
