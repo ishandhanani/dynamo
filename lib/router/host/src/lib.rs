@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{BlockHashOptions, TokensWithHashes, compute_block_hash_for_seq};
@@ -29,6 +29,7 @@ use dynamo_kv_indexer::host::{
 };
 use dynamo_kv_router::config::{KvRouterConfig, min_initial_workers_from_env};
 use dynamo_kv_router::plugins::experimental::resident_blocks::RESIDENT_BLOCKS;
+use dynamo_kv_router::plugins::experimental::state_sync::ReplicaBus;
 use dynamo_kv_router::plugins::host::HintPolicyFactory;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::check_role;
@@ -103,6 +104,7 @@ use dynamo_state_sync::{
     indexer::{self, Indexer, KvEventSourceRequirement},
     load::SchedulerLoadSender,
     membership::KvSourceMembershipWatch,
+    replica_bus::{DEFAULT_RCVHWM, EventPlaneTopicBus},
     runtime_configs::RuntimeConfigWatch,
     sequence::{SequenceError, SequenceRequest},
 };
@@ -828,7 +830,7 @@ pub struct KvRouter {
     /// Optional session-aware logical prefix index.
     session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
     /// Replica bus attached to [`RequestClassifierContext`] when router replica sync is enabled.
-    classifier_replica_bus: Option<Arc<dynamo_state_sync::replica_bus::EventPlaneTopicBus>>,
+    classifier_replica_bus: Option<Arc<dyn ReplicaBus>>,
 }
 
 fn resolve_tracking_model_name(
@@ -1156,20 +1158,13 @@ impl KvRouter {
         }
 
         let classifier_replica_bus = if kv_router_config.router_replica_sync {
-            match dynamo_state_sync::replica_bus::EventPlaneTopicBus::new(
+            let bus = EventPlaneTopicBus::new(
                 endpoint.clone(),
-                1_024,
-                cancellation_token.child_token(),
-            ) {
-                Ok(bus) => Some(Arc::new(bus)),
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "failed to initialize classifier replica bus; request classifiers will run local-only"
-                    );
-                    None
-                }
-            }
+                DEFAULT_RCVHWM,
+                cancellation_token.clone(),
+            )
+            .context("create the request classifier replica bus")?;
+            Some(Arc::new(bus) as Arc<dyn ReplicaBus>)
         } else {
             None
         };
@@ -1239,9 +1234,8 @@ impl KvRouter {
                 })
                 .collect()
         });
-        match self.classifier_replica_bus.as_ref() {
-            Some(bus) => ctx.with_replica_bus(Arc::clone(bus)
-                as Arc<dyn dynamo_kv_router::plugins::experimental::state_sync::ReplicaBus>),
+        match &self.classifier_replica_bus {
+            Some(bus) => ctx.with_replica_bus(Arc::clone(bus)),
             None => ctx,
         }
     }

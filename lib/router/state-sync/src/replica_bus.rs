@@ -37,6 +37,10 @@ use crate::direct_zmq_fan_in::{
 
 pub type FanInObserverFn = Arc<dyn Fn(FanInObservation) + Send + Sync>;
 
+/// The receive high-water mark a replica bus sets on its direct-ZMQ subscriptions unless a
+/// caller has a reason to pick another.
+pub const DEFAULT_RCVHWM: i32 = 1_024;
+
 pub struct EventPlaneBusConfig {
     pub rcvhwm: i32,
     pub outbound_capacity: usize,
@@ -50,7 +54,7 @@ pub struct EventPlaneBusConfig {
 impl Default for EventPlaneBusConfig {
     fn default() -> Self {
         Self {
-            rcvhwm: 1_024,
+            rcvhwm: DEFAULT_RCVHWM,
             outbound_capacity: DEFAULT_CHANNEL_CAPACITY,
             inbound_capacity: DEFAULT_CHANNEL_CAPACITY,
             publishes_outbound: true,
