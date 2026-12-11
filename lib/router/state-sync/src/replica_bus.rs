@@ -715,7 +715,7 @@ struct TopicBusState {
 ///
 /// An open returns before the topic's transport has started. The transport starts in the
 /// background and a failed start is retried, with backoff, until the topic is closed; frames
-/// queued when a start fails are dropped.
+/// published meanwhile wait in the topic's bounded queue.
 ///
 /// [`ReplicaBus::replica_id`] is this bus's incarnation id, minted at construction, before
 /// any topic has a transport. It is not the `source_id` peers see on this bus's frames: each
@@ -780,7 +780,7 @@ impl EventPlaneTopicBus {
             self.cancel.child_token()
         };
 
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
         let endpoint = self.endpoint.clone();
         let rcvhwm = self.rcvhwm;
         let outbound_capacity = self.outbound_capacity;
@@ -818,8 +818,8 @@ impl EventPlaneTopicBus {
                         "failed to start plugin event-plane topic bus; retrying"
                     );
                 }
-                // Frames queued for a transport that did not start would only go out stale.
-                while outbound_rx.try_recv().is_ok() {}
+                // Frames published meanwhile wait in the opener's bounded queue and go out once
+                // the transport is up: nothing else would resend them.
                 tokio::select! {
                     _ = task_cancel.cancelled() => return,
                     _ = tokio::time::sleep(retry_delay) => {}
