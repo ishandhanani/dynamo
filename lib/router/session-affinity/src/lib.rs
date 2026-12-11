@@ -173,6 +173,8 @@ pub enum ReplicaApplyOutcome {
     ReplacedNewer,
     IgnoredInitializing,
     IgnoredConflict,
+    /// A binding recovered from a worker had already been idle for the TTL or longer.
+    IgnoredExpired,
     RejectedSessionId,
     RejectedCapacity,
 }
@@ -789,8 +791,8 @@ impl SessionAffinity {
 
     /// Apply a session binding recovered from a worker's local indexer,
     /// discounting `idle_ms` (measured on the worker's monotonic clock) from
-    /// this table's configured TTL. Entries already idle for `>= ttl` advance
-    /// the local sequence and are skipped.
+    /// this table's configured TTL. An entry already idle for `>= ttl` advances
+    /// the local sequence and is skipped as [`ReplicaApplyOutcome::IgnoredExpired`].
     pub fn apply_recovered_binding(
         &self,
         session_id: String,
@@ -929,13 +931,11 @@ impl Inner {
         version: AffinityVersion,
         idle_ms: u64,
     ) -> ReplicaApplyOutcome {
-        if session_id.len() > self.max_session_id_bytes {
-            return ReplicaApplyOutcome::RejectedSessionId;
-        }
-        self.observe_replica_sequence(version.sequence);
         let remaining = self.ttl.saturating_sub(Duration::from_millis(idle_ms));
         if remaining.is_zero() {
-            return ReplicaApplyOutcome::IgnoredConflict;
+            // Not applied, but its version still orders the next one this table takes.
+            self.observe_replica_sequence(version.sequence);
+            return ReplicaApplyOutcome::IgnoredExpired;
         }
         self.apply_replica_update_with_ttl(session_id, target, version, remaining)
     }
@@ -2094,7 +2094,7 @@ mod tests {
                 },
                 10_000,
             ),
-            ReplicaApplyOutcome::IgnoredConflict
+            ReplicaApplyOutcome::IgnoredExpired
         );
         assert_eq!(t.query_target("expired", None).unwrap(), None);
         assert!(t.peek_sequence() > 500);
