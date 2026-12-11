@@ -885,8 +885,10 @@ impl State {
             });
         } else if request.began_program {
             match request.prior_program {
-                // Nothing here removes a session with a turn in flight, so a program that is
-                // gone ended on a peer during the turn. It stays ended.
+                // A program that is gone ended during the turn: on a peer, or after another
+                // turn of the session that the host dispatched without asking the gate. A
+                // final one removes the program; any other, once it completes, leaves it
+                // idle to expire or be evicted. It stays ended.
                 Some(prior) if self.programs.contains_key(&session_id) => {
                     self.replace_program(session_id.clone(), prior)
                 }
