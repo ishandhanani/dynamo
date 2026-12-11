@@ -387,9 +387,10 @@ impl State {
     }
 
     /// Applies a peer's record when it is newer than what this router holds for the session.
-    /// Returns whether a held head may now go: the record freed room on a rank, it is for a
-    /// session with a turn queued here, or it brought forward the next retention expiry,
-    /// which holds are timed against. A peer taking room, the common record, wakes nothing.
+    /// Returns whether a held head may now go: a turn is queued here, and the record freed
+    /// room on a rank, is for a session with a turn queued here, or brought forward the next
+    /// retention expiry, which holds are timed against. A peer taking room, the common
+    /// record, wakes nothing.
     pub(crate) fn apply_remote_event(&mut self, event: ProgramWireEvent, now: Instant) -> bool {
         let ProgramWireEvent {
             session_id,
@@ -476,9 +477,11 @@ impl State {
             .programs
             .get(&session_id)
             .and_then(|program| program.booked_charge);
-        let wake = freed_room(charge_before, charge_after)
-            || self.queued.contains_key(&session_id)
-            || self.next_retention_expiry != next_expiry;
+        // A head the gate holds is a turn this ledger queued: with none, nothing can go.
+        let wake = !self.queued.is_empty()
+            && (freed_room(charge_before, charge_after)
+                || self.queued.contains_key(&session_id)
+                || self.next_retention_expiry != next_expiry);
         if removed {
             self.record_tombstone(session_id, version, now);
         }
@@ -2378,9 +2381,9 @@ mod tests {
             )
         };
 
-        // The first retention expiry to be scheduled wakes the queue: holds are timed
-        // against the next one.
-        assert!(state.apply_remote_event(idle("i", 1, 10), now));
+        // With no turn queued here there is no head to release, whatever the record frees.
+        assert!(!state.apply_remote_event(idle("i", 1, 10), now));
+        register(&mut state, "h1", "h", 100, now);
 
         // A peer's dispatch takes room, and a pause mark frees none: no held head can go.
         assert!(!state.apply_remote_event(reasoning(2), now));
@@ -2390,7 +2393,8 @@ mod tests {
         assert_eq!(state.normal_usage[&worker(1)], 400);
         // The same record again changes nothing a hold depends on.
         assert!(!state.apply_remote_event(acting(5), now));
-        // A program idle for longer than any other brings the next expiry forward.
+        // A program idle for longer than any other brings the next expiry forward, and
+        // holds are timed against it.
         assert!(state.apply_remote_event(idle("j", 6, 20), now));
 
         // A record for a session with a turn queued here always wakes it: the turn may now
