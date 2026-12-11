@@ -1024,7 +1024,7 @@ worker_selection:
     )
     .unwrap();
     let mut router_config = RouterConfig {
-        router_mode: dynamo_runtime::pipeline::RouterMode::LeastLoaded,
+        router_mode: dynamo_runtime::pipeline::RouterMode::RoundRobin,
         ..RouterConfig::default()
     };
     router_config.kv_router_config.router_policy_config =

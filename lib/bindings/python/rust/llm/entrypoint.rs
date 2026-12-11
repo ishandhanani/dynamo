@@ -1129,7 +1129,7 @@ fn validate_router_plugin_input(
 ) -> Result<(), &'static str> {
     if plugins.has_custom_plugins() {
         if !router_mode.is_kv_routing() {
-            let hosted_allowed = router_mode == dynamo_runtime::pipeline::RouterMode::LeastLoaded
+            let hosted_allowed = router_mode.supports_bidirectional()
                 && plugins.request_classifier().is_none()
                 && plugins.worker_selection().is_some_and(|factory| {
                     use dynamo_kv_router::plugins::host::WorkerSelectionPolicyHostExt;
