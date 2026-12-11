@@ -315,30 +315,37 @@ impl State {
             .collect()
     }
 
+    /// Applies a peer's record when it is newer than what this router holds for the session.
+    /// Returns whether a held head may now go: the record freed room on a rank, it is for a
+    /// session with a turn queued here, or it brought forward the next retention expiry,
+    /// which holds are timed against. A peer taking room, the common record, wakes nothing.
     pub(crate) fn apply_remote_event(&mut self, event: ProgramWireEvent, now: Instant) -> bool {
-        self.next_sequence = self
-            .next_sequence
-            .max(event.version.sequence.saturating_add(1));
+        let ProgramWireEvent {
+            session_id,
+            version,
+            state,
+        } = event;
+        self.next_sequence = self.next_sequence.max(version.sequence.saturating_add(1));
         let retention = self.config.session_retention();
         self.tombstones
             .retain(|_, (_, expires_at)| *expires_at > now);
 
-        let current_version = self
+        let held = self
             .programs
-            .get(&event.session_id)
-            .map(|program| program.version)
-            .into_iter()
-            .chain(
-                self.tombstones
-                    .get(&event.session_id)
-                    .map(|(version, _)| *version),
-            )
-            .max();
-        if current_version.is_some_and(|cur| event.version <= cur) {
+            .get(&session_id)
+            .map(|program| (program.version, program.booked_charge));
+        let current_version = held.map(|(version, _)| version).max(
+            self.tombstones
+                .get(&session_id)
+                .map(|(version, _)| *version),
+        );
+        if current_version.is_some_and(|current| version <= current) {
             return false;
         }
+        let charge_before = held.and_then(|(_, charge)| charge);
+        let next_expiry = self.next_retention_expiry;
 
-        match event.state {
+        let removed = match state {
             ProgramWireState::Live {
                 status,
                 lifecycle,
@@ -348,9 +355,8 @@ impl State {
                 marked_for_pause,
                 acting_age_ms,
             } => {
-                self.tombstones.remove(&event.session_id);
-                let version = event.version;
-                let local_turn = self.in_flight.contains_key(&event.session_id);
+                self.tombstones.remove(&session_id);
+                let local_turn = self.in_flight.contains_key(&session_id);
                 let acting_since = acting_age_ms
                     .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now));
                 let peer_turn_since =
@@ -375,25 +381,33 @@ impl State {
                 // A program this router already holds is changed where it stands, so its
                 // charge and its index entries move only when the record moves them.
                 if self
-                    .update_program_inner(&event.session_id, false, apply)
+                    .update_program_inner(&session_id, false, apply)
                     .is_none()
                 {
                     let mut program = Program::new(token_total);
                     apply(&mut program);
-                    self.insert_program_inner(event.session_id.clone(), program, false);
+                    self.insert_program_inner(session_id.clone(), program, false);
                 }
-                self.schedule_retention_expiry(&event.session_id, now);
-                true
+                self.schedule_retention_expiry(&session_id, now);
+                false
             }
             ProgramWireState::Tombstone => {
-                let removed = self
-                    .remove_program_inner(&event.session_id, false)
-                    .is_some();
-                self.tombstones
-                    .insert(event.session_id, (event.version, now + retention));
-                removed
+                self.remove_program_inner(&session_id, false);
+                true
             }
+        };
+        let charge_after = self
+            .programs
+            .get(&session_id)
+            .and_then(|program| program.booked_charge);
+        let wake = freed_room(charge_before, charge_after)
+            || self.queued.contains_key(&session_id)
+            || self.next_retention_expiry != next_expiry;
+        if removed {
+            self.tombstones
+                .insert(session_id, (version, now + retention));
         }
+        wake
     }
 
     /// Records a classified request. The gate decides when it goes.
@@ -1425,6 +1439,18 @@ fn program_charge(
     (charge > 0).then_some((worker, charge))
 }
 
+/// Whether a program's charge going from `before` to `after` gave room back to a rank.
+fn freed_room(
+    before: Option<(WorkerWithDpRank, usize)>,
+    after: Option<(WorkerWithDpRank, usize)>,
+) -> bool {
+    match (before, after) {
+        (Some((from, held)), Some((to, holds))) => from != to || holds < held,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 fn scale_tokens(tokens: usize, factor: f64) -> usize {
     (tokens as f64 * factor).floor().max(0.0) as usize
 }
@@ -1623,6 +1649,26 @@ mod tests {
             *marked_for_pause = true;
         }
         event
+    }
+
+    /// `event` with its program idle for `age`.
+    fn idle_for(mut event: ProgramWireEvent, age: Duration) -> ProgramWireEvent {
+        if let ProgramWireState::Live { acting_age_ms, .. } = &mut event.state {
+            *acting_age_ms = Some(duration_to_u64_ms(age));
+        }
+        event
+    }
+
+    /// A peer's record that `session_id` ended, at `sequence`.
+    fn tombstone(session_id: &str, sequence: u64) -> ProgramWireEvent {
+        ProgramWireEvent {
+            session_id: session_id.into(),
+            version: ProgramVersion {
+                sequence,
+                writer_id: PEER,
+            },
+            state: ProgramWireState::Tombstone,
+        }
     }
 
     #[test]
@@ -2225,6 +2271,53 @@ mod tests {
         assert!(!state.active_by_worker.contains_key(&worker(1)));
         assert!(state.active_by_worker[&worker(2)].contains("p"));
         assert_eq!(state.marked_for_pause, 0);
+    }
+
+    #[test]
+    fn a_peers_record_wakes_the_queue_only_when_a_held_head_may_go() {
+        let mut state = synced(config());
+        // Later than now, so the idle times below can be subtracted from it.
+        let now = Instant::now() + Duration::from_secs(3_600);
+        let reasoning = |sequence| {
+            live(
+                "p",
+                sequence,
+                ProgramStatus::Reasoning,
+                Some(worker(1)),
+                500,
+            )
+        };
+        let acting = |sequence| live("p", sequence, ProgramStatus::Acting, Some(worker(1)), 300);
+        let idle = |session_id, sequence, minutes: u64| {
+            idle_for(
+                live(session_id, sequence, ProgramStatus::Acting, None, 100),
+                Duration::from_secs(60 * minutes),
+            )
+        };
+
+        // The first retention expiry to be scheduled wakes the queue: holds are timed
+        // against the next one.
+        assert!(state.apply_remote_event(idle("i", 1, 10), now));
+
+        // A peer's dispatch takes room, and a pause mark frees none: no held head can go.
+        assert!(!state.apply_remote_event(reasoning(2), now));
+        assert!(!state.apply_remote_event(marked(reasoning(3)), now));
+        // Its completion at a smaller footprint gives room back.
+        assert!(state.apply_remote_event(acting(4), now));
+        assert_eq!(state.normal_usage[&worker(1)], 400);
+        // The same record again changes nothing a hold depends on.
+        assert!(!state.apply_remote_event(acting(5), now));
+        // A program idle for longer than any other brings the next expiry forward.
+        assert!(state.apply_remote_event(idle("j", 6, 20), now));
+
+        // A record for a session with a turn queued here always wakes it: the turn may now
+        // continue the peer's program instead of waiting for room as a new one.
+        register(&mut state, "q1", "q", 100, now);
+        assert!(state.apply_remote_event(idle("q", 7, 0), now));
+
+        // A tombstone frees the program's charge; one for an unknown session frees nothing.
+        assert!(state.apply_remote_event(tombstone("p", 8), now));
+        assert!(!state.apply_remote_event(tombstone("x", 9), now));
     }
 
     #[test]
