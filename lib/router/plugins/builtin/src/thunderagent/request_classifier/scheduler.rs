@@ -383,7 +383,6 @@ impl State {
             let state = match self.programs.get_mut(&session_id) {
                 Some(program) => {
                     program.version = version;
-                    self.tombstones.remove(session_id.as_str());
                     program.to_wire_state(now)
                 }
                 None => {
@@ -1190,6 +1189,12 @@ impl State {
         self.index(indexed, &session_id);
         if announce {
             self.mark_dirty(&session_id);
+            // A session that ended and starts again here is no longer ended. This is where a
+            // tombstone is cleared, once for the program, so the drain that runs on every
+            // turn does not look for one.
+            if !self.tombstones.is_empty() {
+                self.tombstones.remove(session_id.as_str());
+            }
         }
         if paused {
             self.paused_programs.insert(session_id.clone());
@@ -2548,6 +2553,35 @@ mod tests {
         // The turn's end has nothing more to announce.
         complete(&mut state, "a2", worker(1), 120, &caps, now);
         assert!(state.drain_sync_events(now).is_empty());
+    }
+
+    #[test]
+    fn a_session_that_starts_again_here_loses_its_tombstone() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        register(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 250, &caps, now);
+        state
+            .register(
+                RequestRegistration::new("a2".into(), "a".into(), 100, request_progress(100), true),
+                now,
+            )
+            .unwrap();
+        state.dispatched("a2", Some(worker(1)), &caps, now);
+        complete(&mut state, "a2", worker(1), 120, &caps, now);
+        state.drain_sync_events(now);
+        assert!(state.tombstones.contains_key("a"));
+
+        // The session id is used again: its new program is announced live, and the tombstone
+        // of the one that ended is gone.
+        register(&mut state, "a3", "a", 200, now);
+        state.dispatched("a3", Some(worker(1)), &caps, now);
+        let events = state.drain_sync_events(now);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0].state, ProgramWireState::Live { .. }));
+        assert!(state.tombstones.is_empty());
     }
 
     #[test]
