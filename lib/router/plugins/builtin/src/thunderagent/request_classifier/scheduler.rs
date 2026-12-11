@@ -729,7 +729,10 @@ impl State {
 
     /// Frees a program slot for a new session at the program limit by evicting the idle
     /// program that has been acting longest. Returns `false` when none can go; the session
-    /// then runs untracked.
+    /// then runs untracked. A program with no idle time has a turn in flight, here or on a
+    /// peer, and is never the victim. The eviction is announced: a peer applies this router's
+    /// new program without a limit check, so its ledger stays bounded only if it drops the
+    /// victim too.
     fn make_room_for_program(&mut self, session_id: &str) -> bool {
         if self.programs.contains_key(session_id)
             || self.programs.len() < self.config.max_tracked_requests
@@ -740,8 +743,9 @@ impl State {
             .programs
             .iter()
             .filter(|(candidate, _)| !self.session_has_request(candidate.as_str()))
-            .min_by_key(|(_, program)| program.acting_since)
-            .map(|(candidate, _)| candidate.clone());
+            .filter_map(|(candidate, program)| Some((program.acting_since?, candidate)))
+            .min_by_key(|(acting_since, _)| *acting_since)
+            .map(|(_, candidate)| candidate.clone());
         let Some(evicted) = evicted else {
             return false;
         };
@@ -1520,6 +1524,39 @@ mod tests {
         );
     }
 
+    const PEER: u64 = 9;
+
+    /// A ledger that replicates, as writer 7.
+    fn synced(config: ThunderAgentConfig) -> State {
+        State::new_with_sync(config, Some(7))
+    }
+
+    /// A peer's record of an active program, at `sequence`.
+    fn live(
+        session_id: &str,
+        sequence: u64,
+        status: ProgramStatus,
+        assigned_worker: Option<WorkerWithDpRank>,
+        token_total: usize,
+    ) -> ProgramWireEvent {
+        ProgramWireEvent {
+            session_id: session_id.into(),
+            version: ProgramVersion {
+                sequence,
+                writer_id: PEER,
+            },
+            state: ProgramWireState::Live {
+                status,
+                lifecycle: ProgramLifecycle::Active,
+                assigned_worker,
+                token_total,
+                step_count: 1,
+                marked_for_pause: false,
+                acting_age_ms: (status == ProgramStatus::Acting).then_some(0),
+            },
+        }
+    }
+
     #[test]
     fn new_program_goes_to_the_least_used_rank_and_is_charged_on_dispatch() {
         let mut state = state(config());
@@ -1921,6 +1958,40 @@ mod tests {
             Err(ThunderAgentError::RequestLimitExceeded { limit: 2 })
         ));
         assert_eq!(state.requests.len(), 2);
+    }
+
+    #[test]
+    fn program_limit_never_evicts_a_peers_in_flight_program() {
+        let mut state = synced(ThunderAgentConfig {
+            max_tracked_requests: 2,
+            ..config()
+        });
+        let caps = capacities(&[(1, 10_000)]);
+        let now = Instant::now();
+        // One idle program, and one whose turn is in flight on a peer.
+        register(&mut state, "a1", "a", 100, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 100, &caps, now);
+        state.apply_remote_event(
+            live("p", 1, ProgramStatus::Reasoning, Some(worker(1)), 100),
+            now,
+        );
+
+        // The idle program goes; the peer's turn keeps its entry.
+        register(&mut state, "c1", "c", 100, now);
+        state.dispatched("c1", Some(worker(1)), &caps, now);
+        assert!(!state.programs.contains_key("a"));
+        assert!(state.programs.contains_key("p"));
+        assert!(state.programs.contains_key("c"));
+
+        // With every program busy, a new session runs untracked and the peer hears nothing
+        // about its own program.
+        state.drain_sync_events(now);
+        register(&mut state, "d1", "d", 100, now);
+        state.dispatched("d1", Some(worker(1)), &caps, now);
+        assert!(!state.programs.contains_key("d"));
+        assert!(state.programs.contains_key("p"));
+        assert!(state.drain_sync_events(now).is_empty());
     }
 
     #[test]
