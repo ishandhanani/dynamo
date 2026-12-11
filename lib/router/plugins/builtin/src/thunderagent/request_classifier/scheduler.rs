@@ -9,28 +9,87 @@
 //! changes nothing; [`State::dispatched`] commits the head the host took; lifecycle events
 //! settle the ledger. Every path that can release a held head reports `true` so the caller can
 //! wake the queue, and a path that cannot reports `false` so it does not.
+//!
+//! With replica sync on, a changed program is sent to the peer routers as a whole record
+//! under a last-writer-wins version, and a peer's record replaces the local program. A router
+//! announces what it alone decides: its own turns, and pausing, resuming, or evicting an idle
+//! program. It keeps to itself what every router reaches without being told (a regular
+//! retention expiry, a worker leaving) and a pause mark on a turn in flight on a peer, so a
+//! record never carries one router's stale copy of another router's turn.
 
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
 use dynamo_kv_router::plugins::request_classifier::*;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::super::ThunderAgentConfig;
 use super::ThunderAgentError;
 use super::capacity::WorkerCapacitySnapshot;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProgramStatus {
+// The wire types below are sent to every peer on every program change, as msgpack maps so a
+// field can be added later. Their keys and variant names are one or two letters: spelled
+// out, the names are two thirds of a record.
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct ProgramVersion {
+    #[serde(rename = "q")]
+    pub(crate) sequence: u64,
+    #[serde(rename = "w")]
+    pub(crate) writer_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ProgramStatus {
+    #[serde(rename = "R")]
     Reasoning,
+    #[serde(rename = "A")]
     Acting,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ProgramLifecycle {
+    #[serde(rename = "A")]
     Active,
+    #[serde(rename = "P")]
     Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProgramWireEvent {
+    #[serde(rename = "s")]
+    pub(crate) session_id: String,
+    #[serde(rename = "v")]
+    pub(crate) version: ProgramVersion,
+    #[serde(rename = "p")]
+    pub(crate) state: ProgramWireState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ProgramWireState {
+    #[serde(rename = "L")]
+    Live {
+        #[serde(rename = "s")]
+        status: ProgramStatus,
+        #[serde(rename = "l")]
+        lifecycle: ProgramLifecycle,
+        /// The rank as `(worker_id, dp_rank)`.
+        #[serde(rename = "w")]
+        assigned_worker: Option<(u64, u32)>,
+        #[serde(rename = "t")]
+        token_total: usize,
+        #[serde(rename = "n")]
+        step_count: usize,
+        #[serde(rename = "m")]
+        marked_for_pause: bool,
+        #[serde(rename = "a")]
+        acting_age_ms: Option<u64>,
+    },
+    #[serde(rename = "T")]
+    Tombstone,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +107,11 @@ pub(crate) struct Program {
     pub(crate) step_count: usize,
     marked_for_pause: bool,
     acting_since: Option<Instant>,
+    /// When a peer last reported this program with a turn in flight there. That turn's
+    /// terminal event can be lost (a dropped frame, a peer that exits), so the program expires
+    /// one session retention after this instead of waiting for it.
+    peer_turn_since: Option<Instant>,
+    version: ProgramVersion,
 }
 
 impl Program {
@@ -62,8 +126,36 @@ impl Program {
             step_count: 1,
             marked_for_pause: false,
             acting_since: None,
+            peer_turn_since: None,
+            version: ProgramVersion::default(),
         }
     }
+
+    fn to_wire_state(&self, now: Instant) -> ProgramWireState {
+        ProgramWireState::Live {
+            status: self.status,
+            lifecycle: self.lifecycle,
+            assigned_worker: self
+                .assigned_worker
+                .map(|worker| (worker.worker_id, worker.dp_rank)),
+            token_total: current_token_total(self),
+            step_count: self.step_count,
+            marked_for_pause: self.marked_for_pause,
+            acting_age_ms: self
+                .acting_since
+                .map(|since| duration_to_u64_ms(now.saturating_duration_since(since))),
+        }
+    }
+}
+
+fn duration_to_u64_ms(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+fn initial_sequence() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| (d.as_nanos() as u64).max(1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +177,10 @@ pub(crate) struct RequestState {
     /// request aborts without completing.
     prior_program: Option<Program>,
     began_program: bool,
+    /// A peer's newer record for the session was applied while this turn was in flight. The
+    /// program is the peer's from then on, so an abort leaves it as the peer reported it
+    /// instead of putting `prior_program` back over it.
+    superseded: bool,
 }
 
 pub(crate) struct RequestRegistration {
@@ -160,7 +256,23 @@ pub(crate) struct State {
     /// refused without walking the ranks, so a gate wake costs O(held lanes), not O(held
     /// lanes x ranks).
     room_cache: Option<RoomCache>,
+    /// The id this router's versions carry. `None` when the ledger is not replicated, and
+    /// then no program is marked for the peers.
+    writer_id: Option<u64>,
+    next_sequence: u64,
+    dirty_programs: HashSet<String>,
+    /// The version each ended session was removed at and when to forget it, so an older
+    /// record that arrives late does not bring the session back.
+    tombstones: HashMap<Arc<str>, (ProgramVersion, Instant)>,
+    /// The tombstones in the order they were recorded. Retention is one constant, so that is
+    /// also the order they expire in: expiring pops a prefix instead of scanning the map.
+    /// A tombstone's key is one allocation, shared with the map.
+    tombstone_expiry: VecDeque<(Instant, Arc<str>)>,
 }
+
+/// The largest dirty set kept for the next drain. Draining a set costs its capacity, not its
+/// length, and one pause pass over a full rank leaves thousands of buckets behind.
+const DIRTY_SET_KEPT_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 struct RoomCache {
@@ -173,7 +285,12 @@ struct RoomCache {
 }
 
 impl State {
+    #[cfg(test)]
     pub(crate) fn new(config: ThunderAgentConfig) -> Self {
+        Self::new_with_sync(config, None)
+    }
+
+    pub(crate) fn new_with_sync(config: ThunderAgentConfig, replica_id: Option<u64>) -> Self {
         Self {
             config,
             programs: HashMap::new(),
@@ -188,7 +305,221 @@ impl State {
             capacity_snapshot_id: None,
             usage_version: 0,
             room_cache: None,
+            writer_id: replica_id,
+            next_sequence: initial_sequence(),
+            dirty_programs: HashSet::new(),
+            tombstones: HashMap::new(),
+            tombstone_expiry: VecDeque::new(),
         }
+    }
+
+    /// Stops marking programs for the peers: there is no handle to send them through.
+    pub(crate) fn stop_sync(&mut self) {
+        self.writer_id = None;
+        self.dirty_programs.clear();
+    }
+
+    /// Records that `session_id` ended at `version`. At the program limit the oldest
+    /// tombstone makes way, so the map is bounded like the ledger it guards.
+    fn record_tombstone(&mut self, session_id: &str, version: ProgramVersion, now: Instant) {
+        if self.tombstone_expiry.len() >= self.config.max_tracked_requests {
+            self.drop_oldest_tombstone();
+        }
+        let expires_at = now + self.config.session_retention();
+        let session_id: Arc<str> = Arc::from(session_id);
+        self.tombstone_expiry
+            .push_back((expires_at, Arc::clone(&session_id)));
+        self.tombstones.insert(session_id, (version, expires_at));
+    }
+
+    /// Forgets the tombstones whose retention has passed: the front of the queue.
+    fn expire_tombstones(&mut self, now: Instant) {
+        while self
+            .tombstone_expiry
+            .front()
+            .is_some_and(|(expires_at, _)| *expires_at <= now)
+        {
+            self.drop_oldest_tombstone();
+        }
+    }
+
+    fn drop_oldest_tombstone(&mut self) {
+        let Some((expires_at, session_id)) = self.tombstone_expiry.pop_front() else {
+            return;
+        };
+        // A session that ended again since has a later entry of its own, and one that came
+        // back has no tombstone.
+        if self
+            .tombstones
+            .get(&*session_id)
+            .is_some_and(|(_, current)| *current <= expires_at)
+        {
+            self.tombstones.remove(&*session_id);
+        }
+    }
+
+    /// Whether a program change is waiting to be drained for the peers.
+    pub(crate) fn has_sync_events(&self) -> bool {
+        !self.dirty_programs.is_empty()
+    }
+
+    pub(crate) fn drain_sync_events(&mut self, now: Instant) -> Vec<ProgramWireEvent> {
+        // Nothing is marked while sync is off.
+        let Some(writer_id) = self.writer_id else {
+            return Vec::new();
+        };
+        if self.dirty_programs.is_empty() {
+            return Vec::new();
+        }
+        self.expire_tombstones(now);
+        let mut dirty = std::mem::take(&mut self.dirty_programs);
+        let mut events = Vec::with_capacity(dirty.len());
+        for session_id in dirty.drain() {
+            let version = ProgramVersion {
+                sequence: self.next_sequence,
+                writer_id,
+            };
+            self.next_sequence = self.next_sequence.saturating_add(1);
+            let state = match self.programs.get_mut(&session_id) {
+                Some(program) => {
+                    program.version = version;
+                    program.to_wire_state(now)
+                }
+                None => {
+                    self.record_tombstone(&session_id, version, now);
+                    ProgramWireState::Tombstone
+                }
+            };
+            events.push(ProgramWireEvent {
+                session_id,
+                version,
+                state,
+            });
+        }
+        // A small set is put back for its capacity. A large one would make every later drain
+        // walk and clear all of its buckets for the one or two programs a turn changes.
+        if dirty.capacity() <= DIRTY_SET_KEPT_CAPACITY {
+            self.dirty_programs = dirty;
+        }
+        events
+    }
+
+    /// Applies a peer's record when it is newer than what this router holds for the session.
+    /// Returns whether a held head may now go: a turn is queued here, and the record freed
+    /// room on a rank, is for a session with a turn queued here, or brought forward the next
+    /// retention expiry, which holds are timed against. A peer taking room, the common
+    /// record, wakes nothing.
+    pub(crate) fn apply_remote_event(&mut self, event: ProgramWireEvent, now: Instant) -> bool {
+        let ProgramWireEvent {
+            session_id,
+            version,
+            state,
+        } = event;
+        self.next_sequence = self.next_sequence.max(version.sequence.saturating_add(1));
+        self.expire_tombstones(now);
+
+        // Each map is read once for the session id, under the ledger lock: the program found
+        // here is the one the record changes below.
+        let held = self.programs.get_mut(&session_id);
+        let tombstone = self
+            .tombstones
+            .get(session_id.as_str())
+            .map(|(version, _)| *version);
+        let current_version = held.as_ref().map(|program| program.version).max(tombstone);
+        if current_version.is_some_and(|current| version <= current) {
+            return false;
+        }
+        // The peer's record replaces whatever this router was still about to announce for
+        // the session: sending that now would put this router's version on the peer's state.
+        if !self.dirty_programs.is_empty() {
+            self.dirty_programs.remove(&session_id);
+        }
+        let charge_before = held.as_ref().and_then(|program| program.booked_charge);
+        let next_expiry = self.next_retention_expiry;
+        let queued = self.queued.contains_key(&session_id);
+
+        let charge_after = match state {
+            ProgramWireState::Live {
+                status,
+                lifecycle,
+                assigned_worker,
+                token_total,
+                step_count,
+                marked_for_pause,
+                acting_age_ms,
+            } => {
+                if tombstone.is_some() {
+                    self.tombstones.remove(session_id.as_str());
+                }
+                let assigned_worker = assigned_worker
+                    .map(|(worker_id, dp_rank)| WorkerWithDpRank::new(worker_id, dp_rank));
+                // The session's turn in flight here, if it has one, was dispatched on an older
+                // view of the session than this record.
+                let local_turn = match self.in_flight.get(&session_id) {
+                    Some(request_id) => {
+                        if let Some(request) = self.requests.get_mut(request_id) {
+                            request.superseded = true;
+                        }
+                        true
+                    }
+                    None => false,
+                };
+                let acting_since = acting_age_ms
+                    .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now));
+                let peer_turn_since =
+                    (status == ProgramStatus::Reasoning && !local_turn).then_some(now);
+                let apply = |program: &mut Program| {
+                    program.status = status;
+                    program.lifecycle = lifecycle;
+                    program.assigned_worker = assigned_worker;
+                    program.token_total = token_total;
+                    program.step_count = step_count;
+                    program.marked_for_pause = marked_for_pause;
+                    program.acting_since = acting_since;
+                    program.peer_turn_since = peer_turn_since;
+                    program.version = version;
+                    // Progress is this router's own view of a turn. It outlives the record
+                    // only while that turn is in flight here: an idle program's kept reply
+                    // signal belongs to an earlier turn, not to the one the peer is reporting.
+                    if !local_turn {
+                        program.request_progress = None;
+                    }
+                };
+                // A program this router already holds is changed where it stands, so its
+                // charge and its index entries move only when the record moves them.
+                let charge_after = match held {
+                    Some(program) => {
+                        let ((), before, after) = change_program(&self.config, program, apply);
+                        self.rebook(&session_id, before, after);
+                        after.charge
+                    }
+                    None => {
+                        let mut program = Program::new(token_total);
+                        apply(&mut program);
+                        self.insert_program_inner(session_id, program, false)
+                    }
+                };
+                // A session with a turn here, in flight or queued, has no deadline. Any other
+                // was just left without progress, so its deadline is the one
+                // `resolve_retention_deadline` gives such a program, read from the record.
+                if !(local_turn || queued)
+                    && let Some(since) = acting_since.or(peer_turn_since)
+                {
+                    self.expire_by(since + self.config.session_retention());
+                }
+                charge_after
+            }
+            ProgramWireState::Tombstone => {
+                self.remove_program_inner(&session_id, false);
+                self.record_tombstone(&session_id, version, now);
+                None
+            }
+        };
+        // A head the gate holds is a turn this ledger queued: with none, nothing can go.
+        !self.queued.is_empty()
+            && (freed_room(charge_before, charge_after)
+                || queued
+                || self.next_retention_expiry != next_expiry)
     }
 
     /// Records a classified request. The gate decides when it goes.
@@ -226,6 +557,7 @@ impl State {
                 registered_at: now,
                 prior_program: None,
                 began_program: false,
+                superseded: false,
             },
         );
         Ok(())
@@ -369,6 +701,12 @@ impl State {
         let prior = if session_final {
             let prior = self.remove_program(&session_id);
             freed = prior.is_some();
+            if prior.is_none() {
+                // A session this router does not hold may still be live on a peer, whose
+                // record of it has not arrived or was lost. Its end is announced all the
+                // same, and the tombstone turns that record away if it comes late.
+                self.mark_dirty(&session_id);
+            }
             prior
         } else {
             let prior = self.programs.get(&session_id).cloned();
@@ -382,6 +720,7 @@ impl State {
                     program.request_progress = Some(progress);
                     program.step_count = program.step_count.saturating_add(1);
                     program.acting_since = None;
+                    program.peer_turn_since = None;
                     if let Some(target) = target {
                         program.assigned_worker = Some(target);
                     }
@@ -463,24 +802,35 @@ impl State {
         expired || cleared || resumed || paused
     }
 
+    /// Whether a `Sent` for `request_id` leaves the ledger as it is: the request is not in
+    /// it, or the gate committed it and the selector chose the worker its program is on.
+    pub(crate) fn sent_changes_nothing(&self, request_id: &str, worker: WorkerWithDpRank) -> bool {
+        self.requests.get(request_id).is_none_or(|request| {
+            request.phase == RequestPhase::Dispatched && !self.reassigned(request, worker)
+        })
+    }
+
+    /// Whether the selector sent `request`'s turn to a worker other than its program's.
+    fn reassigned(&self, request: &RequestState, worker: WorkerWithDpRank) -> bool {
+        !request.session_final
+            && self
+                .programs
+                .get(&request.session_id)
+                .is_some_and(|program| program.assigned_worker != Some(worker))
+    }
+
     /// Records the worker the selector chose for a dispatched turn.
     fn sent(&mut self, request_id: &str, worker: WorkerWithDpRank) -> bool {
         let Some(request) = self.requests.get(request_id) else {
             return false;
         };
-        if request.session_final {
+        // The selector usually honors the gate's target, which leaves the ledger as it was.
+        if !self.reassigned(request, worker) {
             return false;
         }
         let session_id = request.session_id.clone();
-        // The selector usually honors the gate's target, which leaves the ledger as it was.
-        let reassigned = self
-            .programs
-            .get(&session_id)
-            .is_some_and(|program| program.assigned_worker != Some(worker));
-        if reassigned {
-            self.set_assignment(&session_id, Some(worker));
-        }
-        reassigned
+        self.set_assignment(&session_id, Some(worker));
+        true
     }
 
     fn finish_request(
@@ -523,9 +873,26 @@ impl State {
             if pause {
                 self.pause_acting(&session_id);
             }
+        } else if request.superseded {
+            // The peer's record stands, and nothing is announced: only this router's view of
+            // the aborted turn goes. A turn the record reported in flight on the peer is
+            // timed from now, as it was not while this router's own turn ran.
+            self.update_program_inner(&session_id, false, |program| {
+                program.request_progress = None;
+                if program.status == ProgramStatus::Reasoning {
+                    program.peer_turn_since = Some(now);
+                }
+            });
         } else if request.began_program {
             match request.prior_program {
-                Some(prior) => self.replace_program(session_id.clone(), prior),
+                // A program that is gone ended during the turn: on a peer, or after another
+                // turn of the session that the host dispatched without asking the gate. A
+                // final one removes the program; any other, once it completes, leaves it
+                // idle to expire or be evicted. It stays ended.
+                Some(prior) if self.programs.contains_key(&session_id) => {
+                    self.replace_program(session_id.clone(), prior)
+                }
+                Some(_) => {}
                 None => {
                     self.remove_program(&session_id);
                 }
@@ -550,7 +917,10 @@ impl State {
 
     /// Frees a program slot for a new session at the program limit by evicting the idle
     /// program that has been acting longest. Returns `false` when none can go; the session
-    /// then runs untracked.
+    /// then runs untracked. A program with no idle time has a turn in flight, here or on a
+    /// peer, and is never the victim. The eviction is announced: a peer applies this router's
+    /// new program without a limit check, so its ledger stays bounded only if it drops the
+    /// victim too.
     fn make_room_for_program(&mut self, session_id: &str) -> bool {
         if self.programs.contains_key(session_id)
             || self.programs.len() < self.config.max_tracked_requests
@@ -561,8 +931,9 @@ impl State {
             .programs
             .iter()
             .filter(|(candidate, _)| !self.session_has_request(candidate.as_str()))
-            .min_by_key(|(_, program)| program.acting_since)
-            .map(|(candidate, _)| candidate.clone());
+            .filter_map(|(candidate, program)| Some((program.acting_since?, candidate)))
+            .min_by_key(|(acting_since, _)| *acting_since)
+            .map(|(_, candidate)| candidate.clone());
         let Some(evicted) = evicted else {
             return false;
         };
@@ -738,33 +1109,54 @@ impl State {
         session_id: &str,
         update: impl FnOnce(&mut Program) -> R,
     ) -> Option<R> {
-        let program = self.programs.get_mut(session_id)?;
-        let before = program.booked_charge;
-        let indexed_before = indexed_worker(program);
-        let marked_before = program.marked_for_pause;
-        let result = update(program);
-        let after = program_charge(&self.config, program);
-        program.booked_charge = after;
-        let indexed_after = indexed_worker(program);
-        let paused = program.lifecycle == ProgramLifecycle::Paused;
-        let marked_after = program.marked_for_pause;
+        self.update_program_inner(session_id, true, update)
+            .map(|(result, _)| result)
+    }
 
+    /// Changes a program and keeps the charges, indexes, and counts in step. `announce` sends
+    /// the result to the peer routers. Returns the update's result with the program's charge
+    /// after it.
+    fn update_program_inner<R>(
+        &mut self,
+        session_id: &str,
+        announce: bool,
+        update: impl FnOnce(&mut Program) -> R,
+    ) -> Option<(R, Option<(WorkerWithDpRank, usize)>)> {
+        let program = self.programs.get_mut(session_id)?;
+        let (result, before, after) = change_program(&self.config, program, update);
+        self.rebook(session_id, before, after);
+        if announce {
+            self.mark_dirty(session_id);
+        }
+        Some((result, after.charge))
+    }
+
+    /// Moves the charges, indexes, and counts from what they held for a program to what the
+    /// program is after a change.
+    fn rebook(&mut self, session_id: &str, before: Booking, after: Booking) {
         self.marked_for_pause =
-            self.marked_for_pause - usize::from(marked_before) + usize::from(marked_after);
-        if before != after {
-            self.subtract_charge(before);
-            self.add_charge(after);
+            self.marked_for_pause - usize::from(before.marked) + usize::from(after.marked);
+        if before.charge != after.charge {
+            self.subtract_charge(before.charge);
+            self.add_charge(after.charge);
         }
-        if indexed_before != indexed_after {
-            self.unindex(indexed_before, session_id);
-            self.index(indexed_after, session_id);
+        if before.indexed != after.indexed {
+            self.unindex(before.indexed, session_id);
+            self.index(after.indexed, session_id);
         }
-        if paused {
+        if after.paused && !before.paused {
             self.paused_programs.insert(session_id.to_owned());
-        } else {
+        } else if before.paused && !after.paused {
             self.paused_programs.remove(session_id);
         }
-        Some(result)
+    }
+
+    /// Queues `session_id`'s program, or its removal, for the peer routers. A program that
+    /// changes several times before the drain is sent once, and its key is copied once.
+    fn mark_dirty(&mut self, session_id: &str) {
+        if self.writer_id.is_some() && !self.dirty_programs.contains(session_id) {
+            self.dirty_programs.insert(session_id.to_owned());
+        }
     }
 
     fn index(&mut self, worker: Option<WorkerWithDpRank>, session_id: &str) {
@@ -788,7 +1180,17 @@ impl State {
         }
     }
 
-    fn insert_program(&mut self, session_id: String, mut program: Program) {
+    fn insert_program(&mut self, session_id: String, program: Program) {
+        self.insert_program_inner(session_id, program, true);
+    }
+
+    /// Returns the charge the program was booked at.
+    fn insert_program_inner(
+        &mut self,
+        session_id: String,
+        mut program: Program,
+        announce: bool,
+    ) -> Option<(WorkerWithDpRank, usize)> {
         let charge = program_charge(&self.config, &program);
         program.booked_charge = charge;
         let indexed = indexed_worker(&program);
@@ -796,25 +1198,42 @@ impl State {
         debug_assert!(!self.programs.contains_key(&session_id));
         self.marked_for_pause += usize::from(program.marked_for_pause);
         self.index(indexed, &session_id);
-        self.programs.insert(session_id.clone(), program);
-        self.add_charge(charge);
-        if paused {
-            self.paused_programs.insert(session_id);
+        if announce {
+            self.mark_dirty(&session_id);
+            // A session that ended and starts again here is no longer ended. This is where a
+            // tombstone is cleared, once for the program, so the drain that runs on every
+            // turn does not look for one.
+            if !self.tombstones.is_empty() {
+                self.tombstones.remove(session_id.as_str());
+            }
         }
+        if paused {
+            self.paused_programs.insert(session_id.clone());
+        }
+        self.programs.insert(session_id, program);
+        self.add_charge(charge);
+        charge
     }
 
     fn remove_program(&mut self, session_id: &str) -> Option<Program> {
+        self.remove_program_inner(session_id, true)
+    }
+
+    fn remove_program_inner(&mut self, session_id: &str, announce: bool) -> Option<Program> {
         let mut program = self.programs.remove(session_id)?;
         self.marked_for_pause -= usize::from(program.marked_for_pause);
         let charge = program.booked_charge.take();
         self.subtract_charge(charge);
         self.unindex(indexed_worker(&program), session_id);
         self.paused_programs.remove(session_id);
+        if announce {
+            self.mark_dirty(session_id);
+        }
         Some(program)
     }
 
     fn replace_program(&mut self, session_id: String, program: Program) {
-        self.remove_program(&session_id);
+        self.remove_program_inner(&session_id, false);
         self.insert_program(session_id, program);
     }
 
@@ -989,7 +1408,11 @@ impl State {
             }
             if usage.get(&worker).copied().unwrap_or(0) > target {
                 for (_, session_id) in reasoning {
-                    self.update_program(&session_id, |program| {
+                    // The mark takes effect where the turn ends. On a peer's turn it only
+                    // keeps this router from picking the program again: that peer marks its
+                    // own turns from the same charges.
+                    let own_turn = self.in_flight.contains_key(&session_id);
+                    self.update_program_inner(&session_id, own_turn, |program| {
                         program.marked_for_pause = true;
                     });
                     changed = true;
@@ -1047,32 +1470,43 @@ impl State {
             .flat_map(|(_, sessions)| sessions.iter().cloned())
             .collect();
         for session_id in &removed {
-            self.set_assignment(session_id, None);
+            // Not announced: each router drops a rank when its own view loses the worker, and
+            // a router that has not discovered a new worker yet must not clear it for the
+            // routers that have.
+            self.update_program_inner(session_id, false, |program| {
+                program.assigned_worker = None;
+            });
         }
         !removed.is_empty()
     }
 
     /// Resolve the deadline for an idle program and clear progress when the
-    /// reply can no longer qualify for shorter retention.
+    /// reply can no longer qualify for shorter retention. A program whose turn is in flight
+    /// on a peer has a deadline too, counted from when the peer last reported it. The flag
+    /// says the deadline is the short one.
     fn resolve_retention_deadline(
         config: &ThunderAgentConfig,
         program: &mut Program,
         now: Instant,
-    ) -> Option<Instant> {
-        let acting_since = program.acting_since?;
+    ) -> Option<(Instant, bool)> {
+        let Some(acting_since) = program.acting_since else {
+            return program
+                .peer_turn_since
+                .map(|since| (since + config.session_retention(), false));
+        };
         if let (Some(retention), Some(progress)) =
             (config.non_tool_retention(), &program.request_progress)
         {
             let short_deadline = acting_since + retention;
             match progress.reply_single_choice_stop() {
-                Some(true) => return Some(short_deadline),
+                Some(true) => return Some((short_deadline, true)),
                 // The frontend can publish after Completed. Check again at the short deadline,
                 // then fall back to the normal deadline if the reply is still unknown.
-                None if now < short_deadline => return Some(short_deadline),
+                None if now < short_deadline => return Some((short_deadline, true)),
                 _ => program.request_progress = None,
             }
         }
-        Some(acting_since + config.session_retention())
+        Some((acting_since + config.session_retention(), false))
     }
 
     fn expire_retained_programs(&mut self, now: Instant) -> bool {
@@ -1089,20 +1523,24 @@ impl State {
             if self.in_flight.contains_key(session_id) || self.queued.contains_key(session_id) {
                 continue;
             }
-            let Some(deadline) = Self::resolve_retention_deadline(&self.config, program, now)
+            let Some((deadline, short)) =
+                Self::resolve_retention_deadline(&self.config, program, now)
             else {
                 continue;
             };
             if now >= deadline {
-                expired.push(session_id.clone());
+                expired.push((session_id.clone(), short));
             } else {
                 next_expiry =
                     Some(next_expiry.map_or(deadline, |next: Instant| next.min(deadline)));
             }
         }
         self.next_retention_expiry = next_expiry;
-        for session_id in &expired {
-            self.remove_program(session_id);
+        for (session_id, short) in &expired {
+            // The regular deadline passes on every router by itself. A short one rests on a
+            // reply only this router saw, so peers are told, by the drain that follows the
+            // check or the event that found it.
+            self.remove_program_inner(session_id, *short);
         }
         !expired.is_empty()
     }
@@ -1111,13 +1549,18 @@ impl State {
         if self.session_has_request(session_id) {
             return;
         }
-        let Some(deadline) = self
+        let Some((deadline, _)) = self
             .programs
             .get_mut(session_id)
             .and_then(|program| Self::resolve_retention_deadline(&self.config, program, now))
         else {
             return;
         };
+        self.expire_by(deadline);
+    }
+
+    /// Brings the next retention expiry forward to `deadline` when that is sooner.
+    fn expire_by(&mut self, deadline: Instant) {
         self.next_retention_expiry = Some(
             self.next_retention_expiry
                 .map_or(deadline, |next| next.min(deadline)),
@@ -1151,6 +1594,41 @@ impl State {
     }
 }
 
+/// What the ledger's charges, indexes, and counts hold for one program.
+#[derive(Clone, Copy)]
+struct Booking {
+    charge: Option<(WorkerWithDpRank, usize)>,
+    indexed: Option<WorkerWithDpRank>,
+    marked: bool,
+    paused: bool,
+}
+
+impl Booking {
+    fn of(program: &Program) -> Self {
+        Self {
+            charge: program.booked_charge,
+            indexed: indexed_worker(program),
+            marked: program.marked_for_pause,
+            paused: program.lifecycle == ProgramLifecycle::Paused,
+        }
+    }
+}
+
+/// Changes `program` and books its new charge on it. Returns the update's result with what
+/// the ledger held for the program before and must hold after, for [`State::rebook`]. Taking
+/// the program, not its session id, lets a caller that has already found it change it without
+/// a second lookup.
+fn change_program<R>(
+    config: &ThunderAgentConfig,
+    program: &mut Program,
+    update: impl FnOnce(&mut Program) -> R,
+) -> (R, Booking, Booking) {
+    let before = Booking::of(program);
+    let result = update(program);
+    program.booked_charge = program_charge(config, program);
+    (result, before, Booking::of(program))
+}
+
 fn program_charge(
     config: &ThunderAgentConfig,
     program: &Program,
@@ -1166,6 +1644,18 @@ fn program_charge(
     };
     let charge = tokens.saturating_add(config.buffer_per_program);
     (charge > 0).then_some((worker, charge))
+}
+
+/// Whether a program's charge going from `before` to `after` gave room back to a rank.
+fn freed_room(
+    before: Option<(WorkerWithDpRank, usize)>,
+    after: Option<(WorkerWithDpRank, usize)>,
+) -> bool {
+    match (before, after) {
+        (Some((from, held)), Some((to, holds))) => from != to || holds < held,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
 }
 
 fn scale_tokens(tokens: usize, factor: f64) -> usize {
@@ -1322,6 +1812,70 @@ mod tests {
             caps,
             now,
         );
+    }
+
+    const PEER: u64 = 9;
+
+    /// A ledger that replicates, as writer 7.
+    fn synced(config: ThunderAgentConfig) -> State {
+        State::new_with_sync(config, Some(7))
+    }
+
+    /// A peer's record of an active program, at `sequence`.
+    fn live(
+        session_id: &str,
+        sequence: u64,
+        status: ProgramStatus,
+        assigned_worker: Option<WorkerWithDpRank>,
+        token_total: usize,
+    ) -> ProgramWireEvent {
+        ProgramWireEvent {
+            session_id: session_id.into(),
+            version: ProgramVersion {
+                sequence,
+                writer_id: PEER,
+            },
+            state: ProgramWireState::Live {
+                status,
+                lifecycle: ProgramLifecycle::Active,
+                assigned_worker: assigned_worker.map(|worker| (worker.worker_id, worker.dp_rank)),
+                token_total,
+                step_count: 1,
+                marked_for_pause: false,
+                acting_age_ms: (status == ProgramStatus::Acting).then_some(0),
+            },
+        }
+    }
+
+    /// `event` with its program marked to pause.
+    fn marked(mut event: ProgramWireEvent) -> ProgramWireEvent {
+        if let ProgramWireState::Live {
+            marked_for_pause, ..
+        } = &mut event.state
+        {
+            *marked_for_pause = true;
+        }
+        event
+    }
+
+    /// `event` with its program idle for `age`.
+    fn idle_for(mut event: ProgramWireEvent, age: Duration) -> ProgramWireEvent {
+        if let ProgramWireState::Live { acting_age_ms, .. } = &mut event.state {
+            *acting_age_ms = Some(duration_to_u64_ms(age));
+        }
+        event
+    }
+
+    /// A peer's record that `session_id` ended, at `sequence`.
+    fn tombstone(session_id: &str, sequence: u64) -> ProgramWireEvent {
+        ProgramWireEvent {
+            session_id: session_id.into(),
+            version: ProgramVersion {
+                sequence,
+                writer_id: PEER,
+            },
+            state: ProgramWireState::Tombstone,
+        }
     }
 
     #[test]
@@ -1725,6 +2279,591 @@ mod tests {
             Err(ThunderAgentError::RequestLimitExceeded { limit: 2 })
         ));
         assert_eq!(state.requests.len(), 2);
+    }
+
+    #[test]
+    fn program_limit_never_evicts_a_peers_in_flight_program() {
+        let mut state = synced(ThunderAgentConfig {
+            max_tracked_requests: 2,
+            ..config()
+        });
+        let caps = capacities(&[(1, 10_000)]);
+        let now = Instant::now();
+        // One idle program, and one whose turn is in flight on a peer.
+        register(&mut state, "a1", "a", 100, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 100, &caps, now);
+        state.apply_remote_event(
+            live("p", 1, ProgramStatus::Reasoning, Some(worker(1)), 100),
+            now,
+        );
+
+        // The idle program goes; the peer's turn keeps its entry.
+        register(&mut state, "c1", "c", 100, now);
+        state.dispatched("c1", Some(worker(1)), &caps, now);
+        assert!(!state.programs.contains_key("a"));
+        assert!(state.programs.contains_key("p"));
+        assert!(state.programs.contains_key("c"));
+
+        // With every program busy, a new session runs untracked and the peer hears nothing
+        // about its own program.
+        state.drain_sync_events(now);
+        register(&mut state, "d1", "d", 100, now);
+        state.dispatched("d1", Some(worker(1)), &caps, now);
+        assert!(!state.programs.contains_key("d"));
+        assert!(state.programs.contains_key("p"));
+        assert!(state.drain_sync_events(now).is_empty());
+    }
+
+    #[test]
+    fn a_peers_in_flight_program_expires_when_its_terminal_event_never_arrives() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            ..config()
+        });
+        let caps = capacities(&[(1, 400)]);
+        let now = Instant::now();
+        // A peer starts a turn that fills the rank, then exits: no completion is ever sent.
+        state.apply_remote_event(
+            live("p", 1, ProgramStatus::Reasoning, Some(worker(1)), 200),
+            now,
+        );
+        assert_eq!(state.normal_usage[&worker(1)], 300);
+        register(&mut state, "b1", "b", 200, now);
+        let expiry = now + Duration::from_secs(30);
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::Hold {
+                until: Some(expiry)
+            }
+        );
+
+        // One retention after the peer last reported it, the program goes and b fits. Every
+        // router reaches that deadline itself, so nothing is announced.
+        assert_eq!(state.check("b1", &caps, expiry), go(Some(worker(1))));
+        assert!(!state.programs.contains_key("p"));
+        assert!(state.drain_sync_events(expiry).is_empty());
+    }
+
+    #[test]
+    fn a_peers_turn_does_not_inherit_this_routers_earlier_reply() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // Turn 1 runs here and ends with a plain stop.
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+        progress.record_single_choice_stop();
+        state.drain_sync_events(now);
+
+        // Turn 2 runs on a peer and ends in a tool call. Its record carries no reply signal,
+        // and turn 1's does not stand in for it: the program keeps its regular retention.
+        let turn_two_done = now + Duration::from_secs(1);
+        let newer = state.programs["a"].version.sequence + 1;
+        state.apply_remote_event(
+            live("a", newer, ProgramStatus::Acting, Some(worker(1)), 300),
+            turn_two_done,
+        );
+        assert!(state.programs["a"].request_progress.is_none());
+        register(&mut state, "b1", "b", 100, turn_two_done);
+        state.check("b1", &caps, turn_two_done + Duration::from_secs(5));
+        assert!(state.programs.contains_key("a"));
+    }
+
+    #[test]
+    fn a_short_retention_expiry_is_announced_and_a_regular_one_is_not() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // a's reply ends with a confirmed stop; b's finish reason never arrives.
+        let a = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+        a.record_single_choice_stop();
+        let _b = register_with_updater(&mut state, "b1", "b", 200, now);
+        state.dispatched("b1", Some(worker(1)), &caps, now);
+        complete(&mut state, "b1", worker(1), 200, &caps, now);
+        state.drain_sync_events(now);
+        register(&mut state, "c1", "c", 100, now);
+
+        // Peers cannot see the reply that earned a its short retention, so they are told.
+        let short_deadline = now + Duration::from_secs(5);
+        state.check("c1", &caps, short_deadline);
+        let events = state.drain_sync_events(short_deadline);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id, "a");
+        assert_eq!(events[0].state, ProgramWireState::Tombstone);
+
+        // b runs out its regular retention, which every router does by itself.
+        let regular_deadline = now + Duration::from_secs(30);
+        state.check("c1", &caps, regular_deadline);
+        assert!(!state.programs.contains_key("b"));
+        assert!(state.drain_sync_events(regular_deadline).is_empty());
+    }
+
+    #[test]
+    fn changes_to_a_peers_turn_and_lost_workers_are_not_announced() {
+        let mut state = synced(ThunderAgentConfig {
+            pause_threshold: 0.9,
+            pause_target: 0.6,
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // A peer's turn takes most of rank 1, and a local turn pushes it past the threshold.
+        state.apply_remote_event(
+            live("p", 1, ProgramStatus::Reasoning, Some(worker(1)), 700),
+            now,
+        );
+        register(&mut state, "a1", "a", 100, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+
+        // Both turns are marked to pause when they end. Only this router's own turn is sent:
+        // a record for p would carry this router's copy of the peer's turn.
+        assert!(state.programs["p"].marked_for_pause);
+        assert!(state.programs["a"].marked_for_pause);
+        let announced = |events: Vec<ProgramWireEvent>| -> Vec<String> {
+            events.into_iter().map(|event| event.session_id).collect()
+        };
+        assert_eq!(announced(state.drain_sync_events(now)), ["a"]);
+
+        // The worker leaves this router's view. The peer's program loses the rank here, and
+        // the peers are told nothing beyond a's completion.
+        let without_worker = capacities(&[(2, 1_000)]);
+        complete(&mut state, "a1", worker(1), 100, &without_worker, now);
+        assert_eq!(state.programs["p"].assigned_worker, None);
+        assert_eq!(announced(state.drain_sync_events(now)), ["a"]);
+    }
+
+    #[test]
+    fn a_peers_record_changes_the_program_where_it_stands() {
+        let mut state = synced(config());
+        let now = Instant::now();
+        let reasoning = |sequence| {
+            live(
+                "p",
+                sequence,
+                ProgramStatus::Reasoning,
+                Some(worker(1)),
+                200,
+            )
+        };
+        state.apply_remote_event(reasoning(1), now);
+        assert_eq!(state.normal_usage[&worker(1)], 300);
+
+        // A record that leaves the charge alone leaves every rank's usage alone, so the room
+        // cached for held heads stays valid.
+        let usage_version = state.usage_version;
+        state.apply_remote_event(marked(reasoning(2)), now);
+        assert!(state.programs["p"].marked_for_pause);
+        assert_eq!(state.marked_for_pause, 1);
+        assert_eq!(state.usage_version, usage_version);
+
+        // A record that moves the program moves its charge, its index entry, and its mark.
+        state.apply_remote_event(
+            live("p", 3, ProgramStatus::Acting, Some(worker(2)), 300),
+            now,
+        );
+        assert_eq!(state.normal_usage.get(&worker(1)), None);
+        assert_eq!(state.normal_usage[&worker(2)], 400);
+        assert!(!state.active_by_worker.contains_key(&worker(1)));
+        assert!(state.active_by_worker[&worker(2)].contains("p"));
+        assert_eq!(state.marked_for_pause, 0);
+    }
+
+    #[test]
+    fn a_peers_record_wakes_the_queue_only_when_a_held_head_may_go() {
+        let mut state = synced(config());
+        // Later than now, so the idle times below can be subtracted from it.
+        let now = Instant::now() + Duration::from_secs(3_600);
+        let reasoning = |sequence| {
+            live(
+                "p",
+                sequence,
+                ProgramStatus::Reasoning,
+                Some(worker(1)),
+                500,
+            )
+        };
+        let acting = |sequence| live("p", sequence, ProgramStatus::Acting, Some(worker(1)), 300);
+        let idle = |session_id, sequence, minutes: u64| {
+            idle_for(
+                live(session_id, sequence, ProgramStatus::Acting, None, 100),
+                Duration::from_secs(60 * minutes),
+            )
+        };
+
+        // With no turn queued here there is no head to release, whatever the record frees.
+        assert!(!state.apply_remote_event(idle("i", 1, 10), now));
+        register(&mut state, "h1", "h", 100, now);
+
+        // A peer's dispatch takes room, and a pause mark frees none: no held head can go.
+        assert!(!state.apply_remote_event(reasoning(2), now));
+        assert!(!state.apply_remote_event(marked(reasoning(3)), now));
+        // Its completion at a smaller footprint gives room back.
+        assert!(state.apply_remote_event(acting(4), now));
+        assert_eq!(state.normal_usage[&worker(1)], 400);
+        // The same record again changes nothing a hold depends on.
+        assert!(!state.apply_remote_event(acting(5), now));
+        // A program idle for longer than any other brings the next expiry forward, and
+        // holds are timed against it.
+        assert!(state.apply_remote_event(idle("j", 6, 20), now));
+
+        // A record for a session with a turn queued here always wakes it: the turn may now
+        // continue the peer's program instead of waiting for room as a new one.
+        register(&mut state, "q1", "q", 100, now);
+        assert!(state.apply_remote_event(idle("q", 7, 0), now));
+
+        // A tombstone frees the program's charge; one for an unknown session frees nothing.
+        assert!(state.apply_remote_event(tombstone("p", 8), now));
+        assert!(!state.apply_remote_event(tombstone("x", 9), now));
+    }
+
+    #[test]
+    fn tombstones_block_older_records_until_they_expire_and_stay_bounded() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            max_tracked_requests: 2,
+            ..config()
+        });
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let idle =
+            |session_id, sequence| live(session_id, sequence, ProgramStatus::Acting, None, 100);
+
+        // A session that ended does not come back on an older record that arrives late; a
+        // newer record starts it again and clears the tombstone.
+        state.apply_remote_event(tombstone("a", 5), now);
+        state.apply_remote_event(idle("a", 4), now);
+        assert!(!state.programs.contains_key("a"));
+        state.apply_remote_event(idle("a", 6), now);
+        assert!(state.programs.contains_key("a"));
+        assert!(state.tombstones.is_empty());
+
+        // It ends again 10 s later. The first tombstone's expiry does not take the second
+        // with it, and the second goes at its own.
+        state.apply_remote_event(tombstone("a", 7), after(10));
+        state.apply_remote_event(tombstone("b", 8), after(30));
+        assert!(state.tombstones.contains_key("a"));
+        state.apply_remote_event(tombstone("c", 9), after(40));
+        assert!(!state.tombstones.contains_key("a"));
+        state.apply_remote_event(idle("a", 1), after(40));
+        assert!(state.programs.contains_key("a"));
+
+        // At the limit the oldest tombstone makes way for a new one.
+        state.apply_remote_event(tombstone("d", 10), after(40));
+        state.apply_remote_event(tombstone("e", 11), after(40));
+        let mut kept: Vec<_> = state.tombstones.keys().map(|key| key.to_string()).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["d", "e"]);
+        assert_eq!(state.tombstone_expiry.len(), 2);
+    }
+
+    #[test]
+    fn a_final_turn_ends_a_session_this_router_does_not_hold() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // The session's earlier turn ran on a peer, and that peer's record has not arrived
+        // when its final turn is dispatched here.
+        state
+            .register(
+                RequestRegistration::new("a2".into(), "a".into(), 100, request_progress(100), true),
+                now,
+            )
+            .unwrap();
+        assert_eq!(state.check("a2", &caps, now), go(None));
+        state.dispatched("a2", None, &caps, now);
+        let events = state.drain_sync_events(now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id, "a");
+        assert_eq!(events[0].state, ProgramWireState::Tombstone);
+
+        // The peer's record of the earlier turn arrives late and does not start the session
+        // again here.
+        state.apply_remote_event(
+            live("a", 1, ProgramStatus::Acting, Some(worker(1)), 200),
+            now,
+        );
+        assert!(!state.programs.contains_key("a"));
+
+        // The turn's end has nothing more to announce.
+        complete(&mut state, "a2", worker(1), 120, &caps, now);
+        assert!(state.drain_sync_events(now).is_empty());
+    }
+
+    #[test]
+    fn a_session_that_starts_again_here_loses_its_tombstone() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        register(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 250, &caps, now);
+        state
+            .register(
+                RequestRegistration::new("a2".into(), "a".into(), 100, request_progress(100), true),
+                now,
+            )
+            .unwrap();
+        state.dispatched("a2", Some(worker(1)), &caps, now);
+        complete(&mut state, "a2", worker(1), 120, &caps, now);
+        state.drain_sync_events(now);
+        assert!(state.tombstones.contains_key("a"));
+
+        // The session id is used again: its new program is announced live, and the tombstone
+        // of the one that ended is gone.
+        register(&mut state, "a3", "a", 200, now);
+        state.dispatched("a3", Some(worker(1)), &caps, now);
+        let events = state.drain_sync_events(now);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0].state, ProgramWireState::Live { .. }));
+        assert!(state.tombstones.is_empty());
+    }
+
+    #[test]
+    fn the_newest_version_wins_and_equal_sequences_fall_to_the_writer_id() {
+        let mut state = synced(config());
+        let now = Instant::now();
+        let record = |sequence, writer_id, tokens| {
+            let mut event = live("p", sequence, ProgramStatus::Acting, None, tokens);
+            event.version.writer_id = writer_id;
+            event
+        };
+        state.apply_remote_event(record(5, 4, 100), now);
+
+        // An older record and the same version again change nothing.
+        assert!(!state.apply_remote_event(record(4, 9, 200), now));
+        assert!(!state.apply_remote_event(record(5, 4, 300), now));
+        assert_eq!(state.programs["p"].token_total, 100);
+
+        // Two writers at one sequence: the higher writer id wins, on every router alike.
+        state.apply_remote_event(record(5, 3, 400), now);
+        assert_eq!(state.programs["p"].token_total, 100);
+        state.apply_remote_event(record(5, 6, 500), now);
+        assert_eq!(state.programs["p"].token_total, 500);
+        assert_eq!(
+            state.programs["p"].version,
+            ProgramVersion {
+                sequence: 5,
+                writer_id: 6
+            }
+        );
+    }
+
+    #[test]
+    fn this_routers_next_record_outranks_every_record_it_applied() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // A peer whose sequence runs far ahead of this router's reports an idle session.
+        let ahead = state.next_sequence + 1_000_000;
+        state.apply_remote_event(
+            live("a", ahead, ProgramStatus::Acting, Some(worker(1)), 100),
+            now,
+        );
+
+        // The session's next turn runs here. Its record must replace the peer's everywhere,
+        // so its sequence starts past the one this router saw.
+        register(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        let events = state.drain_sync_events(now);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].version.sequence > ahead);
+        assert_eq!(state.programs["a"].step_count, 2);
+    }
+
+    #[test]
+    fn a_peers_record_during_a_local_turn_leaves_the_turn_with_this_router() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            ..config()
+        });
+        let caps = capacities(&[(1, 10_000)]);
+        let now = Instant::now();
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        let own = state.drain_sync_events(now).remove(0);
+
+        // A newer record for the session arrives while its turn is in flight here.
+        let crossing = live(
+            "a",
+            own.version.sequence + 1,
+            ProgramStatus::Reasoning,
+            Some(worker(1)),
+            200,
+        );
+        state.apply_remote_event(marked(crossing), now);
+
+        // The turn's live token count still drives the charge, and the program does not take
+        // the deadline of a turn in flight on a peer.
+        progress.update_context_tokens(900);
+        assert_eq!(current_token_total(&state.programs["a"]), 900);
+        assert_eq!(state.next_retention_expiry, None);
+        // The mark the record carried stays on the turn and is spent when it ends here.
+        assert!(state.programs["a"].marked_for_pause);
+        complete(&mut state, "a1", worker(1), 950, &caps, now);
+        assert!(!state.programs["a"].marked_for_pause);
+        assert_eq!(state.programs["a"].status, ProgramStatus::Acting);
+        assert_eq!(state.programs["a"].token_total, 950);
+    }
+
+    #[test]
+    fn an_aborted_turn_leaves_a_newer_peer_record_as_the_peer_reported_it() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            ..config()
+        });
+        let caps = capacities(&[(1, 10_000)]);
+        let now = Instant::now();
+        // Dispatches a turn, then applies the record a peer wrote after this router's own.
+        let cross = |state: &mut State, request_id: &str, peer: fn(u64) -> ProgramWireEvent| {
+            state.dispatched(request_id, Some(worker(1)), &caps, now);
+            let own = state.drain_sync_events(now).pop().unwrap();
+            let record = peer(own.version.sequence + 1);
+            let version = record.version;
+            state.apply_remote_event(record, now);
+            version
+        };
+        let abort = |state: &mut State, request_id: &str| {
+            state.on_event(
+                ClassifyEvent::Aborted {
+                    request_id: request_id.into(),
+                    worker: Some(worker(1)),
+                    error: None,
+                },
+                &caps,
+                now,
+            );
+        };
+
+        // A session this router holds: the abort does not put back its state from before the
+        // turn, which the peer's record is newer than, and announces nothing.
+        register(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 250, &caps, now);
+        register(&mut state, "a2", "a", 300, now);
+        let peer_version = cross(&mut state, "a2", |sequence| {
+            live("a", sequence, ProgramStatus::Acting, Some(worker(1)), 400)
+        });
+        abort(&mut state, "a2");
+        assert_eq!(state.programs["a"].token_total, 400);
+        assert_eq!(state.programs["a"].version, peer_version);
+        assert!(state.programs["a"].request_progress.is_none());
+        assert!(state.drain_sync_events(now).is_empty());
+
+        // A session this router first saw with this turn: the abort does not end it for the
+        // fleet. The peer reported a turn of its own in flight, which is timed from the abort.
+        register(&mut state, "b1", "b", 100, now);
+        cross(&mut state, "b1", |sequence| {
+            live(
+                "b",
+                sequence,
+                ProgramStatus::Reasoning,
+                Some(worker(1)),
+                500,
+            )
+        });
+        abort(&mut state, "b1");
+        assert_eq!(state.programs["b"].token_total, 500);
+        assert_eq!(state.programs["b"].peer_turn_since, Some(now));
+        assert!(state.drain_sync_events(now).is_empty());
+
+        // A session a peer ended during the turn: the abort does not start it again.
+        register(&mut state, "c1", "c", 200, now);
+        state.dispatched("c1", Some(worker(1)), &caps, now);
+        complete(&mut state, "c1", worker(1), 250, &caps, now);
+        register(&mut state, "c2", "c", 300, now);
+        cross(&mut state, "c2", |sequence| tombstone("c", sequence));
+        abort(&mut state, "c2");
+        assert!(!state.programs.contains_key("c"));
+        assert!(state.drain_sync_events(now).is_empty());
+    }
+
+    #[test]
+    fn a_queued_turn_continues_the_program_a_peer_reports() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000), (2, 1_000)]);
+        let now = Instant::now();
+        // This router has not heard of the session, so its turn would start a new program on
+        // the least used rank.
+        register(&mut state, "a2", "a", 200, now);
+        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+
+        // The peer that ran the earlier turn reports the session idle on rank 2. The queued
+        // turn is woken and follows it there, as the session's second step.
+        assert!(state.apply_remote_event(
+            live("a", 1, ProgramStatus::Acting, Some(worker(2)), 150),
+            now
+        ));
+        assert_eq!(state.check("a2", &caps, now), go(Some(worker(2))));
+        state.dispatched("a2", Some(worker(2)), &caps, now);
+        assert_eq!(state.programs["a"].step_count, 2);
+    }
+
+    #[test]
+    fn a_peers_record_replaces_an_expiry_this_router_had_not_announced() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        let a = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+        a.record_single_choice_stop();
+        let sent = state.drain_sync_events(now).remove(0);
+        register(&mut state, "c1", "c", 100, now);
+
+        // A check finds a's short retention over and marks its end for the peers.
+        let short_deadline = now + Duration::from_secs(5);
+        state.check("c1", &caps, short_deadline);
+        assert!(!state.programs.contains_key("a"));
+
+        // Before that is drained, a peer starts the session's next turn. The session is the
+        // peer's now: this router announces neither its end nor its own copy of the turn.
+        let next_turn = live(
+            "a",
+            sent.version.sequence + 1,
+            ProgramStatus::Reasoning,
+            Some(worker(1)),
+            300,
+        );
+        state.apply_remote_event(next_turn, short_deadline);
+        assert!(state.programs.contains_key("a"));
+        assert!(state.drain_sync_events(short_deadline).is_empty());
+    }
+
+    #[test]
+    fn a_wide_ledger_event_does_not_leave_its_dirty_set_behind() {
+        let mut state = synced(config());
+        let now = Instant::now();
+        // One event that changes many programs, as a pause pass over a full rank does.
+        for index in 0..500 {
+            state.mark_dirty(&format!("session-{index}"));
+        }
+        assert_eq!(state.drain_sync_events(now).len(), 500);
+        assert!(state.dirty_programs.capacity() <= DIRTY_SET_KEPT_CAPACITY);
+
+        // The small set of an ordinary turn is kept for the next one.
+        state.mark_dirty("a");
+        state.drain_sync_events(now);
+        let kept = state.dirty_programs.capacity();
+        assert!(kept > 0);
+        state.mark_dirty("b");
+        state.drain_sync_events(now);
+        assert_eq!(state.dirty_programs.capacity(), kept);
     }
 
     #[test]

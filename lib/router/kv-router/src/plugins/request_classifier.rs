@@ -10,7 +10,9 @@
 //! Stability and scope are those of [`super`]. The stage lives in `dynamo-admission`; what
 //! only a routing host or the scheduler names from it is in [`super::host`] and in that
 //! crate's `host` module, not here. The dispatch gate a classifier can return is experimental
-//! and lives in `plugins::experimental::dispatch_gate`.
+//! and lives in `plugins::experimental::dispatch_gate`. So is the replica bus that
+//! [`RequestClassifierContext::replica_bus`] returns: it and the state-sync handles a
+//! classifier opens on it live in `plugins::experimental::state_sync`.
 
 pub(crate) mod config;
 pub(crate) mod registry;

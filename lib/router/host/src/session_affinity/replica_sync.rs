@@ -4,10 +4,9 @@
 use anyhow::{Context, Result};
 use dynamo_runtime::component::Client;
 use dynamo_session_affinity::host::{SessionAffinity, SessionAffinityReplicaHandle};
-use dynamo_state_sync::replica_bus::EventPlaneSubjectBus;
+use dynamo_state_sync::replica_bus::{DEFAULT_RCVHWM, EventPlaneSubjectBus};
 
 pub(super) const SESSION_AFFINITY_SUBJECT: &str = "session_affinity_events";
-const DIRECT_ZMQ_RCVHWM: i32 = 1_024;
 
 pub(super) struct ReplicaSyncRuntime {
     bus: EventPlaneSubjectBus,
@@ -19,7 +18,7 @@ impl ReplicaSyncRuntime {
         let bus = EventPlaneSubjectBus::start_default(
             client.endpoint.clone(),
             SESSION_AFFINITY_SUBJECT,
-            DIRECT_ZMQ_RCVHWM,
+            DEFAULT_RCVHWM,
         )
         .await
         .context("start session affinity replica bus")?;

@@ -3,8 +3,8 @@
 
 //! A worker-selection policy and a request classifier written against
 //! `dynamo_kv_router::plugins::{worker_selection, request_classifier}` alone, with the
-//! experimental dispatch gate imported by name: no other path from this crate, no other router
-//! crate. This file is the surface
+//! experimental dispatch gate and replica state sync imported by name: no other path from this
+//! crate, no other router crate. This file is the surface
 //! new plugins target. The tests below play the routing host, so they also name
 //! `plugins::host` and the router configuration.
 
@@ -13,6 +13,10 @@ use std::sync::Arc;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead,
+};
+use dynamo_kv_router::plugins::experimental::state_sync::{
+    BatchPolicy, BatchedStateSyncEvent, BatchedStateSyncHandle, ReplicaBus, StateSyncEvent,
+    StateSyncHandle, encode_msgpack_into,
 };
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
@@ -114,6 +118,58 @@ impl RequestClassifier for ContractClassifier {
     }
 }
 
+/// A classifier with state to share attaches to the host's replica bus, which the context
+/// carries when router replica sync is on, and keeps the one copy of that state itself.
+fn contract_classifier(context: RequestClassifierContext) -> Box<dyn RequestClassifier> {
+    let bus: Option<&Arc<dyn ReplicaBus>> = context.replica_bus();
+    if let Some(bus) = bus {
+        let _: u64 = bus.replica_id();
+        let handle = StateSyncHandle::<u64>::open(
+            bus.as_ref(),
+            "plugin.contract.v1",
+            |event: StateSyncEvent<u64>| match event {
+                StateSyncEvent::Delta { source_id, item } => {
+                    let _: (u64, u64) = (source_id, item);
+                }
+                StateSyncEvent::SequenceGap { source_id, missing } => {
+                    let _: (u64, u64) = (source_id, missing);
+                }
+            },
+        );
+        if let Ok(handle) = handle {
+            let _: u64 = handle.replica_id();
+            let _ = handle.try_emit(&1);
+        }
+
+        // State that changes with every request is queued, and the updates of a short window
+        // travel as one frame, or sooner once a frame is full.
+        let policy: BatchPolicy = BatchPolicy::new(256, std::time::Duration::from_millis(1), 4_096);
+        let batched = BatchedStateSyncHandle::<u64, Vec<u64>>::open(
+            bus.as_ref(),
+            "plugin.contract.batched.v1",
+            policy,
+            true,
+            |updates: &[u64], frame: &mut Vec<u8>| encode_msgpack_into(frame, &updates),
+            |event: BatchedStateSyncEvent<Vec<u64>>| match event {
+                BatchedStateSyncEvent::Batch { source_id, batch } => {
+                    let _: (u64, Vec<u64>) = (source_id, batch);
+                }
+                BatchedStateSyncEvent::SequenceGap { source_id, missing } => {
+                    let _: (u64, u64) = (source_id, missing);
+                }
+                BatchedStateSyncEvent::DecodeError { source_id } => {
+                    let _: u64 = source_id;
+                }
+            },
+        );
+        if let Ok(batched) = batched {
+            let _: u64 = batched.replica_id();
+            let _ = batched.try_enqueue(1);
+        }
+    }
+    Box::new(ContractClassifier)
+}
+
 fn contract_provider(
     _parameters: &WorkerSelectionPolicyParameters,
 ) -> Result<WorkerSelectionPolicyFactory, WorkerSelectionPolicyProviderError> {
@@ -132,7 +188,8 @@ fn plugins_resolve_through_the_registry() {
     let _: Box<dyn WorkerFilter> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerScorer> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerPicker> = Box::new(ContractPolicy);
-    let _: Box<dyn RequestClassifier> = Box::new(ContractClassifier);
+    let classifier: RequestClassifierFactory = Arc::new(contract_classifier);
+    let _: Box<dyn RequestClassifier> = classifier(RequestClassifierContext::new(16, Vec::new));
 
     let mut registry = RouterPluginRegistry::default();
     registry

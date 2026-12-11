@@ -361,7 +361,7 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 </ParamField>
 
 <ParamField path="--router-replica-sync / --no-router-replica-sync" type="boolean" default="false">
-  Enable best-effort active-sequence synchronization through the Runtime event plane.
+  Enable best-effort active-sequence synchronization through the Runtime event plane. A request classifier that shares state between frontends synchronizes it under the same flag; the ThunderAgent classifier shares its program ledger.
 
   Environment variable: `DYN_ROUTER_REPLICA_SYNC`
 </ParamField>

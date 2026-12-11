@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
 use super::bus::{
     AsyncReplicaPublisher, InboundHandler, InboundItem, ReplicaBus, ReplicaBusError,
@@ -142,7 +142,7 @@ async fn collect_batch<T>(
     max_events: usize,
     max_duration: Duration,
     mut flush_timer: Pin<&mut Sleep>,
-    cancel: &CancellationToken,
+    mut cancellation: Pin<&mut WaitForCancellationFuture<'_>>,
 ) -> BatchStop {
     events.clear();
     events.push(first);
@@ -163,7 +163,7 @@ async fn collect_batch<T>(
     while events.len() < max_events {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return BatchStop::Cancelled,
+            _ = &mut cancellation => return BatchStop::Cancelled,
             _ = &mut flush_timer => break,
             ev = rx.recv() => match ev {
                 Some(ev) => {
@@ -208,12 +208,16 @@ async fn run_batcher<T, E>(
     let mut scratch: Vec<u8> = Vec::with_capacity(4_096);
     let flush_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(flush_timer);
+    // One future for the task's life. Built inside each select, it would add a waiter to the
+    // token and remove it again for every record that arrives during a batch window.
+    let cancellation = cancel.cancelled();
+    tokio::pin!(cancellation);
 
     let mut cancelled = false;
     loop {
         let first = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = &mut cancellation => {
                 cancelled = true;
                 break;
             }
@@ -229,7 +233,7 @@ async fn run_batcher<T, E>(
             max_events,
             policy.max_batch_duration,
             flush_timer.as_mut(),
-            &cancel,
+            cancellation.as_mut(),
         )
         .await;
         if stop == BatchStop::Cancelled {
@@ -243,7 +247,7 @@ async fn run_batcher<T, E>(
                 BatchPublisher::Async(async_pub) => {
                     let send_result = tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => {
+                        _ = &mut cancellation => {
                             cancelled = true;
                             break;
                         }

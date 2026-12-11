@@ -12,6 +12,7 @@ mod scheduler;
 
 pub use capacity::{WorkerCapacityProvider, WorkerCapacitySnapshot};
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -21,12 +22,43 @@ use async_trait::async_trait;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
 };
+use dynamo_kv_router::plugins::experimental::state_sync::{
+    BatchPolicy, BatchedStateSyncEvent, BatchedStateSyncHandle, ReplicaBus, encode_msgpack_into,
+};
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
 use thiserror::Error;
 
-use self::scheduler::{RequestRegistration, State};
+use self::scheduler::{ProgramWireEvent, RequestRegistration, State};
 use super::{ConfigError, ThunderAgentConfig};
+
+const THUNDERAGENT_PROGRAMS_SUBJECT: &str = "plugin.thunderagent.programs.v1";
+
+/// The most program records one frame carries: a frame has to stay well under a brokered
+/// transport's message limit.
+const MAX_RECORDS_PER_FRAME: usize = 256;
+
+/// How long a program record waits for others to share its frame. A frame costs both routers
+/// a chain of thread wakes, far more than the records in it, so the records of one window
+/// travel together: a frame leaves when its window ends, or sooner once
+/// `MAX_RECORDS_PER_FRAME` records have queued, as one pause pass over a full rank queues
+/// them. The active-sequence sync under the same flag batches the same way.
+///
+/// The window is a ceiling on the frames a steady load sends, 1,000 a second, short of
+/// frames that fill early, and it delays a record by up to its length. A frame sent after a
+/// longer gap costs more CPU, so a longer window saves little: the paced cases of the
+/// `topic_bus` bench in `dynamo-state-sync` compare 1, 5, and 10 ms.
+const SYNC_BATCH_WINDOW: Duration = Duration::from_millis(1);
+
+/// The shortest queue of records waiting for a frame. One ledger event can change every
+/// program on a rank, so the queue is as long as the program limit when that is longer.
+const MIN_SYNC_QUEUE: usize = 4_096;
+/// The longest that queue is allowed to be, whatever the program limit.
+const MAX_SYNC_QUEUE: usize = 1 << 20;
+
+/// Queues program records and sends them a frame at a time: the records of one batch window,
+/// or `MAX_RECORDS_PER_FRAME` of them once that many have queued.
+type ProgramSync = BatchedStateSyncHandle<ProgramWireEvent, Vec<ProgramWireEvent>>;
 
 /// How long one capacity snapshot serves gate checks before it is rebuilt from the host's
 /// worker view. Checks run once per queue head per dispatch pass; rebuilding per check would
@@ -59,10 +91,15 @@ fn classifier_provider(
         .map_err(|error| RequestClassifierProviderError::new(error.to_string()))?;
 
     Ok(Arc::new(move |context| {
+        let replica_bus = context.replica_bus().cloned();
         let capacity_provider = capacity_provider(context);
         Box::new(
-            ThunderAgentClassifier::new(config.clone(), capacity_provider)
-                .expect("ThunderAgent configuration was validated during catalog resolution"),
+            ThunderAgentClassifier::new_with_replica_bus(
+                config.clone(),
+                capacity_provider,
+                replica_bus,
+            )
+            .expect("ThunderAgent configuration was validated during catalog resolution"),
         )
     }))
 }
@@ -93,11 +130,69 @@ struct Inner {
     capacity_provider: Arc<dyn WorkerCapacityProvider>,
     capacity_cache: Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>,
     recheck: OnceLock<DispatchRecheck>,
+    /// A frame is the program records of one batch window, up to `MAX_RECORDS_PER_FRAME`.
+    sync: OnceLock<ProgramSync>,
+    /// Gaps seen in the peers' frame sequences.
+    sync_gaps: AtomicU64,
 }
 
 impl Inner {
-    fn capacities(&self) -> Arc<WorkerCapacitySnapshot> {
-        let now = Instant::now();
+    /// Queues the programs a ledger event changed for the peers. Nothing is encoded or sent
+    /// here: the handle's batcher sends them a frame at a time, so a peer decodes, locks its
+    /// ledger, and wakes its queue once per frame, not once per program.
+    fn flush_sync(&self, events: Vec<ProgramWireEvent>) {
+        let Some(sync) = self.sync.get() else {
+            return;
+        };
+        for event in events {
+            if let Err(error) = sync.try_enqueue(event) {
+                tracing::trace!(
+                    target: "thunderagent",
+                    %error,
+                    "dropped best-effort ThunderAgent sync update"
+                );
+            }
+        }
+    }
+
+    fn apply_remote_event(&self, event: BatchedStateSyncEvent<Vec<ProgramWireEvent>>) {
+        let changed = match event {
+            BatchedStateSyncEvent::Batch { batch: records, .. } => {
+                let now = Instant::now();
+                let mut state = self.state.lock();
+                // Every record is applied, so this is not `any`, which stops at the first wake.
+                let mut wake = false;
+                for record in records {
+                    wake |= state.apply_remote_event(record, now);
+                }
+                wake
+            }
+            // The handle has counted and logged the frame it could not decode.
+            BatchedStateSyncEvent::DecodeError { .. } => false,
+            BatchedStateSyncEvent::SequenceGap { source_id, missing } => {
+                // Reported on the transport's reader task, once per gap: under sustained loss
+                // that is every frame, so it is logged at powers of two like the drops.
+                let gaps = self.sync_gaps.fetch_add(1, Ordering::Relaxed) + 1;
+                if gaps.is_power_of_two() {
+                    tracing::warn!(
+                        target: "thunderagent",
+                        source_id,
+                        missing,
+                        gaps,
+                        "ThunderAgent state-sync source skipped envelopes"
+                    );
+                }
+                false
+            }
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
+    /// The capacity snapshot for a caller that has already read the clock: `now` is that
+    /// reading, so one call path reads it once, and never under the ledger lock.
+    fn capacities(&self, now: Instant) -> Arc<WorkerCapacitySnapshot> {
         let mut cache = self.capacity_cache.lock();
         if let Some((taken_at, snapshot)) = cache.as_ref()
             && now.duration_since(*taken_at) < CAPACITY_SNAPSHOT_TTL
@@ -118,25 +213,39 @@ impl Inner {
 
     fn on_event(&self, event: ClassifyEvent) {
         let request_id = match &event {
-            ClassifyEvent::Sent { request_id, .. }
-            | ClassifyEvent::Completed { request_id, .. }
+            ClassifyEvent::Sent { request_id, worker } => {
+                // Every request sends this, and most change nothing: a request without a
+                // session is not in the ledger, and the selector usually takes the worker
+                // the gate committed. Those return before the capacity snapshot and the
+                // drain, neither of which they need.
+                if self.state.lock().sent_changes_nothing(request_id, *worker) {
+                    return;
+                }
+                request_id
+            }
+            ClassifyEvent::Completed { request_id, .. }
             | ClassifyEvent::Aborted { request_id, .. } => request_id,
             _ => return,
         };
         let debug_enabled = tracing::enabled!(target: "thunderagent", tracing::Level::DEBUG);
         // The snapshot is taken before the ledger lock, so a cache miss, O(workers), does
         // not hold up the actor's `check`.
-        let capacities = self.capacities();
-        let telemetry = {
+        let now = Instant::now();
+        let capacities = self.capacities(now);
+        let (changed, telemetry, sync_events) = {
             let mut state = self.state.lock();
             if !state.requests.contains_key(request_id) {
                 return;
             }
-            if !state.on_event(event, &capacities, Instant::now()) {
-                return;
-            }
-            debug_enabled.then(|| state.telemetry())
+            let changed = state.on_event(event, &capacities, now);
+            let sync_events = state.drain_sync_events(now);
+            let telemetry = (changed && debug_enabled).then(|| state.telemetry());
+            (changed, telemetry, sync_events)
         };
+        self.flush_sync(sync_events);
+        if !changed {
+            return;
+        }
         self.notify();
         if let Some(telemetry) = telemetry {
             tracing::debug!(
@@ -159,25 +268,73 @@ pub struct ThunderAgentClassifier {
 }
 
 impl ThunderAgentClassifier {
+    #[cfg(test)]
     pub fn new(
         config: ThunderAgentConfig,
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Result<Self, ConfigError> {
+        Self::new_with_replica_bus(config, capacity_provider, None)
+    }
+
+    pub fn new_with_replica_bus(
+        config: ThunderAgentConfig,
+        capacity_provider: Arc<dyn WorkerCapacityProvider>,
+        replica_bus: Option<Arc<dyn ReplicaBus>>,
+    ) -> Result<Self, ConfigError> {
         config.validate()?;
+        let replica_id = replica_bus.as_ref().map(|bus| bus.replica_id());
+        let resume_timeout_seconds = config.resume_timeout_seconds;
+        let max_tracked_requests = config.max_tracked_requests;
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State::new_with_sync(config, replica_id)),
+            capacity_provider,
+            capacity_cache: Mutex::new(None),
+            recheck: OnceLock::new(),
+            sync: OnceLock::new(),
+            sync_gaps: AtomicU64::new(0),
+        });
+        if let Some(bus) = replica_bus {
+            let weak = Arc::downgrade(&inner);
+            let policy = BatchPolicy::new(
+                MAX_RECORDS_PER_FRAME,
+                SYNC_BATCH_WINDOW,
+                max_tracked_requests.clamp(MIN_SYNC_QUEUE, MAX_SYNC_QUEUE),
+            );
+            match ProgramSync::open(
+                bus.as_ref(),
+                THUNDERAGENT_PROGRAMS_SUBJECT,
+                policy,
+                true,
+                |records: &[ProgramWireEvent], frame: &mut Vec<u8>| {
+                    encode_msgpack_into(frame, &records)
+                },
+                move |event| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.apply_remote_event(event);
+                    }
+                },
+            ) {
+                Ok(handle) => {
+                    let _ = inner.sync.set(handle);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thunderagent",
+                        %error,
+                        "failed to open ThunderAgent state-sync handle; continuing local-only"
+                    );
+                    inner.state.lock().stop_sync();
+                }
+            }
+        }
         tracing::info!(
             target: "thunderagent",
-            resume_timeout_seconds = config.resume_timeout_seconds,
-            max_tracked_requests = config.max_tracked_requests,
+            resume_timeout_seconds,
+            max_tracked_requests,
+            replica_sync = inner.sync.get().is_some(),
             "ThunderAgent admission enabled"
         );
-        Ok(Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State::new(config)),
-                capacity_provider,
-                capacity_cache: Mutex::new(None),
-                recheck: OnceLock::new(),
-            }),
-        })
+        Ok(Self { inner })
     }
 }
 
@@ -240,11 +397,21 @@ impl DispatchGate for ThunderAgentGate {
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
             return DispatchDecision::Go { target: None };
         };
-        let capacities = self.inner.capacities();
-        self.inner
-            .state
-            .lock()
-            .check(request_id, &capacities, Instant::now())
+        let now = Instant::now();
+        let capacities = self.inner.capacities(now);
+        // A check settles retention deadlines that have passed, and a short one is announced:
+        // it is sent now, not with the next turn, which a held head may wait a long time for.
+        // Any other check leaves nothing to send and returns straight away.
+        let (decision, sync_events) = {
+            let mut state = self.inner.state.lock();
+            let decision = state.check(request_id, &capacities, now);
+            if !state.has_sync_events() {
+                return decision;
+            }
+            (decision, state.drain_sync_events(now))
+        };
+        self.inner.flush_sync(sync_events);
+        decision
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -252,12 +419,15 @@ impl DispatchGate for ThunderAgentGate {
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
             return;
         };
-        let capacities = self.inner.capacities();
-        let changed =
-            self.inner
-                .state
-                .lock()
-                .dispatched(request_id, target, &capacities, Instant::now());
+        let now = Instant::now();
+        let capacities = self.inner.capacities(now);
+        let (changed, sync_events) = {
+            let mut state = self.inner.state.lock();
+            let changed = state.dispatched(request_id, target, &capacities, now);
+            let sync_events = state.drain_sync_events(now);
+            (changed, sync_events)
+        };
+        self.inner.flush_sync(sync_events);
         if changed {
             self.inner.notify();
         }
@@ -270,14 +440,17 @@ impl DispatchGate for ThunderAgentGate {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use dynamo_kv_router::plugins::experimental::dispatch_gate::{
         DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
     };
     use dynamo_kv_router::plugins::request_classifier::*;
-    use dynamo_kv_router::plugins::testing::{classify, classify_request};
+    use dynamo_kv_router::plugins::testing::{
+        InlineReplicaBus, classify, classify_request, request_progress, request_progress_pair,
+    };
 
+    use super::scheduler::ProgramLifecycle;
     use super::*;
 
     fn config() -> ThunderAgentConfig {
@@ -305,6 +478,86 @@ mod tests {
     fn classifier(values: &[(u64, usize)]) -> ThunderAgentClassifier {
         let snapshot = capacities(values);
         ThunderAgentClassifier::new(config(), Arc::new(move || Arc::clone(&snapshot))).unwrap()
+    }
+
+    /// Two routers' buses, joined when a test calls [`replicate`].
+    fn bus_pair() -> (Arc<InlineReplicaBus>, Arc<InlineReplicaBus>) {
+        (InlineReplicaBus::new(1), InlineReplicaBus::new(2))
+    }
+
+    /// Lets `from`'s batch window pass, then hands the frames it has published to the
+    /// classifier on `to`; returns how many frames.
+    async fn replicate(from: &InlineReplicaBus, to: &InlineReplicaBus) -> usize {
+        tokio::time::sleep(SYNC_BATCH_WINDOW * 2).await;
+        let frames = from.take_frames();
+        let count = frames.len();
+        to.deliver(frames);
+        count
+    }
+
+    fn synced_classifier(
+        config: ThunderAgentConfig,
+        values: &[(u64, usize)],
+        bus: Arc<InlineReplicaBus>,
+    ) -> ThunderAgentClassifier {
+        let snapshot = capacities(values);
+        ThunderAgentClassifier::new_with_replica_bus(
+            config,
+            Arc::new(move || Arc::clone(&snapshot)),
+            Some(bus),
+        )
+        .unwrap()
+    }
+
+    /// Classifies a turn and takes it through the gate; returns the worker it was sent to.
+    async fn dispatch_turn(
+        classifier: &mut ThunderAgentClassifier,
+        request_id: &str,
+        session: &SessionContext,
+        tokens: usize,
+    ) -> WorkerWithDpRank {
+        let request = classify_request(tokens, Some(request_id), Some(session.clone()), None);
+        assert!(classify(classifier, request).is_ok());
+        let gate = classifier.dispatch_gate().unwrap();
+        let head = head(request_id, session, tokens);
+        let worker = match gate.check(&head) {
+            DispatchDecision::Go { target } => target.expect("target worker"),
+            other => panic!("expected Go, got {other:?}"),
+        };
+        gate.dispatched(&head, Some(worker));
+        classifier
+            .on_event(ClassifyEvent::Sent {
+                request_id: request_id.to_owned(),
+                worker,
+            })
+            .await;
+        worker
+    }
+
+    async fn complete_turn(
+        classifier: &mut ThunderAgentClassifier,
+        request_id: &str,
+        worker: WorkerWithDpRank,
+        context_tokens: usize,
+    ) {
+        classifier
+            .on_event(ClassifyEvent::Completed {
+                request_id: request_id.to_owned(),
+                worker,
+                context_tokens: Some(context_tokens),
+            })
+            .await;
+    }
+
+    /// Waits until `router`'s ledger satisfies `seen`, for state that arrives from a peer.
+    async fn wait_for_state(router: &ThunderAgentClassifier, seen: impl Fn(&State) -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !seen(&router.inner.state.lock()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for replicated ThunderAgent state");
     }
 
     fn session_request(request_id: &str, session_id: &str, tokens: usize) -> ClassifyRequest {
@@ -465,5 +718,249 @@ mod tests {
                 target: Some(WorkerWithDpRank::new(1, 0))
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_that_changes_nothing_takes_no_capacity_snapshot() {
+        let snapshot = capacities(&[(1, 1_000), (2, 1_000)]);
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&taken);
+        let mut classifier = ThunderAgentClassifier::new(
+            config(),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&snapshot)
+            }),
+        )
+        .unwrap();
+        let gate = classifier.dispatch_gate().unwrap();
+        let session = SessionContext::new("a".into(), None, None, None);
+        let worker = WorkerWithDpRank::new(1, 0);
+        assert!(classify(&mut classifier, session_request("a1", "a", 200)).is_ok());
+        gate.dispatched(&head("a1", &session, 200), Some(worker));
+        let sent = |request_id: &str, worker| ClassifyEvent::Sent {
+            request_id: request_id.to_owned(),
+            worker,
+        };
+
+        // Past the life of the snapshot the dispatch took, so whoever needs one takes it anew.
+        tokio::time::advance(CAPACITY_SNAPSHOT_TTL * 2).await;
+        let before = taken.load(Ordering::Relaxed);
+        // Neither the selector agreeing with the gate nor a request without a session does.
+        classifier.on_event(sent("a1", worker)).await;
+        classifier.on_event(sent("plain", worker)).await;
+        assert_eq!(taken.load(Ordering::Relaxed), before);
+
+        // A selector that chose another worker moves the program, and the ledger rebalances.
+        let other = WorkerWithDpRank::new(2, 0);
+        classifier.on_event(sent("a1", other)).await;
+        assert_eq!(taken.load(Ordering::Relaxed), before + 1);
+        let state = classifier.inner.state.lock();
+        assert_eq!(state.programs["a"].assigned_worker, Some(other));
+    }
+
+    #[tokio::test]
+    async fn a_ledger_whose_sync_handle_did_not_open_marks_nothing_for_peers() {
+        // The bus already has this topic open for another classifier, so the open fails.
+        let bus = InlineReplicaBus::new(1);
+        let _first = synced_classifier(config(), &[(1, 1_000)], Arc::clone(&bus));
+        let router = synced_classifier(config(), &[(1, 1_000)], bus);
+        assert!(router.inner.sync.get().is_none());
+
+        // With no handle to send through, a changed program is not queued for the peers.
+        let now = Instant::now();
+        let mut state = router.inner.state.lock();
+        let turn =
+            RequestRegistration::new("a1".into(), "a".into(), 200, request_progress(200), false);
+        state.register(turn, now).unwrap();
+        state.dispatched("a1", None, &capacities(&[(1, 1_000)]), now);
+        assert!(state.programs.contains_key("a"));
+        assert!(state.drain_sync_events(now).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_retention_expiry_found_by_a_check_reaches_the_peer_without_another_turn() {
+        let (bus_a, bus_b) = bus_pair();
+        let config = ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        };
+        let mut router_a = synced_classifier(config.clone(), &[(1, 1_000)], Arc::clone(&bus_a));
+        let router_b = synced_classifier(config, &[(1, 1_000)], Arc::clone(&bus_b));
+        let gate_a = router_a.dispatch_gate().unwrap();
+        let session_a = SessionContext::new("a".into(), None, None, None);
+        let session_b = SessionContext::new("b".into(), None, None, None);
+        let worker = WorkerWithDpRank::new(1, 0);
+
+        // a's turn runs on router A and ends with a confirmed stop. The turn is registered
+        // with the ledger directly, to keep the handle that confirms the stop.
+        let (progress, reply) = request_progress_pair(200);
+        let turn = RequestRegistration::new("a1".into(), "a".into(), 200, progress, false);
+        router_a
+            .inner
+            .state
+            .lock()
+            .register(turn, Instant::now())
+            .unwrap();
+        gate_a.dispatched(&head("a1", &session_a, 200), Some(worker));
+        complete_turn(&mut router_a, "a1", worker, 200).await;
+        reply.record_single_choice_stop();
+        replicate(&bus_a, &bus_b).await;
+        assert!(router_b.inner.state.lock().programs.contains_key("a"));
+
+        // At the short deadline, all that happens on router A is a gate check of a waiting
+        // head. That check ends the program and sends its end, with no other turn to carry it.
+        assert!(classify(&mut router_a, session_request("b1", "b", 100)).is_ok());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        gate_a.check(&head("b1", &session_b, 100));
+        assert!(!router_a.inner.state.lock().programs.contains_key("a"));
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
+        assert!(!router_b.inner.state.lock().programs.contains_key("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_program_record_stays_small_on_the_wire() {
+        // The values at their widest: 64-bit ids, a UUID session id, a six-figure context.
+        let bus = InlineReplicaBus::new(u64::MAX);
+        let mut router = synced_classifier(config(), &[(u64::MAX, 1_000_000)], Arc::clone(&bus));
+        let session = SessionContext::new(
+            "0195c2e4-7b1a-7c3e-9f20-5d8a1b2c3d4e".into(),
+            None,
+            None,
+            None,
+        );
+        dispatch_turn(&mut router, "r1", &session, 120_000).await;
+        tokio::time::sleep(SYNC_BATCH_WINDOW * 2).await;
+
+        // A dispatch is one record, and a record goes to every peer on every program change:
+        // its keys are one letter each to keep it near a hundred bytes.
+        let frames = bus.take_frames();
+        assert_eq!(frames.len(), 1);
+        for frame in frames.iter() {
+            assert!(frame.len() <= 128, "frame is {} bytes", frame.len());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_on_one_router_reaches_its_peer() {
+        let (bus_a, bus_b) = bus_pair();
+        let config = ThunderAgentConfig {
+            pause_threshold: 0.9,
+            pause_target: 0.6,
+            ..config()
+        };
+        let mut router_a = synced_classifier(config.clone(), &[(1, 1_000)], Arc::clone(&bus_a));
+        let router_b = synced_classifier(config, &[(1, 1_000)], Arc::clone(&bus_b));
+        let session_a = SessionContext::new("a".into(), None, None, None);
+        let session_b = SessionContext::new("b".into(), None, None, None);
+
+        // a goes idle at 400 tokens, then b's turn starts.
+        let worker = dispatch_turn(&mut router_a, "a1", &session_a, 400).await;
+        complete_turn(&mut router_a, "a1", worker, 400).await;
+        let worker = dispatch_turn(&mut router_a, "b1", &session_b, 300).await;
+        replicate(&bus_a, &bus_b).await;
+
+        // b ends at 500 tokens, which takes the rank past its pause threshold and pauses a:
+        // one ledger event changes two programs, and the peer applies both.
+        complete_turn(&mut router_a, "b1", worker, 500).await;
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
+        let state_b = router_b.inner.state.lock();
+        assert_eq!(state_b.programs["a"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state_b.programs["b"].lifecycle, ProgramLifecycle::Active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_records_of_one_batch_window_share_a_frame() {
+        let (bus_a, bus_b) = bus_pair();
+        let mut router_a = synced_classifier(config(), &[(1, 1_000)], Arc::clone(&bus_a));
+        let router_b = synced_classifier(config(), &[(1, 1_000)], Arc::clone(&bus_b));
+        let session_a = SessionContext::new("a".into(), None, None, None);
+        let session_b = SessionContext::new("b".into(), None, None, None);
+
+        // Three ledger events in one batch window: a's dispatch and completion, and b's
+        // dispatch. The peer gets one frame and applies every record in it.
+        let worker = dispatch_turn(&mut router_a, "a1", &session_a, 200).await;
+        complete_turn(&mut router_a, "a1", worker, 250).await;
+        let worker = dispatch_turn(&mut router_a, "b1", &session_b, 300).await;
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
+        {
+            let state_b = router_b.inner.state.lock();
+            assert!(state_b.programs.contains_key("a"));
+            assert!(state_b.programs.contains_key("b"));
+        }
+
+        // An event after the window goes in a frame of its own.
+        complete_turn(&mut router_a, "b1", worker, 350).await;
+        assert_eq!(replicate(&bus_a, &bus_b).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_its_worker_and_history_across_routers() {
+        use dynamo_kv_router::plugins::testing::InMemoryReplicaCluster;
+
+        let cluster = InMemoryReplicaCluster::new();
+        let make_router = |replica_id: u64| {
+            let bus = cluster.add_replica_with_id(replica_id);
+            let ctx = RequestClassifierContext::new(16, move || {
+                vec![
+                    WorkerInfo::new(
+                        WorkerWithDpRank::new(1, 0),
+                        WorkerCapacity::new(None, Some(100)),
+                    ),
+                    WorkerInfo::new(
+                        WorkerWithDpRank::new(2, 0),
+                        WorkerCapacity::new(None, Some(100)),
+                    ),
+                ]
+            })
+            .with_replica_bus(bus);
+            let provider = capacity_provider(ctx.clone());
+            ThunderAgentClassifier::new_with_replica_bus(
+                config(),
+                provider,
+                ctx.replica_bus().cloned(),
+            )
+            .unwrap()
+        };
+
+        let mut router_a = make_router(1);
+        let mut router_b = make_router(2);
+        let session = SessionContext::new("sess-42".into(), None, None, None);
+
+        // Turn 1 on router A -> pinned to a worker and replicated to router B.
+        let worker = dispatch_turn(&mut router_a, "req-1", &session, 120).await;
+        complete_turn(&mut router_a, "req-1", worker, 150).await;
+        wait_for_state(&router_b, |state| {
+            state
+                .programs
+                .get("sess-42")
+                .and_then(|p| p.assigned_worker)
+                == Some(worker)
+        })
+        .await;
+
+        // Turn 2 on router B preserves worker affinity and bumps step_count to 2.
+        assert_eq!(
+            dispatch_turn(&mut router_b, "req-2", &session, 180).await,
+            worker
+        );
+        complete_turn(&mut router_b, "req-2", worker, 220).await;
+        wait_for_state(&router_a, |state| {
+            state
+                .programs
+                .get("sess-42")
+                .is_some_and(|p| p.step_count == 2)
+        })
+        .await;
+
+        // Final turn completes on router B -> tombstone removes sess-42 on router A.
+        let final_session = SessionContext::new("sess-42".into(), None, Some(true), None);
+        assert_eq!(
+            dispatch_turn(&mut router_b, "req-3", &final_session, 240).await,
+            worker
+        );
+        complete_turn(&mut router_b, "req-3", worker, 260).await;
+        wait_for_state(&router_a, |state| !state.programs.contains_key("sess-42")).await;
     }
 }

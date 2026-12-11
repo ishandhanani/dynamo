@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{BlockHashOptions, TokensWithHashes, compute_block_hash_for_seq};
@@ -29,6 +29,7 @@ use dynamo_kv_indexer::host::{
 };
 use dynamo_kv_router::config::{KvRouterConfig, min_initial_workers_from_env};
 use dynamo_kv_router::plugins::experimental::resident_blocks::RESIDENT_BLOCKS;
+use dynamo_kv_router::plugins::experimental::state_sync::ReplicaBus;
 use dynamo_kv_router::plugins::host::HintPolicyFactory;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::check_role;
@@ -103,6 +104,7 @@ use dynamo_state_sync::{
     indexer::{self, Indexer, KvEventSourceRequirement},
     load::SchedulerLoadSender,
     membership::KvSourceMembershipWatch,
+    replica_bus::{DEFAULT_RCVHWM, EventPlaneTopicBus},
     runtime_configs::RuntimeConfigWatch,
     sequence::{SequenceError, SequenceRequest},
 };
@@ -827,6 +829,8 @@ pub struct KvRouter {
     teardown_task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
     /// Optional session-aware logical prefix index.
     session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
+    /// Replica bus attached to [`RequestClassifierContext`] when router replica sync is enabled.
+    classifier_replica_bus: Option<Arc<dyn ReplicaBus>>,
 }
 
 fn resolve_tracking_model_name(
@@ -1153,6 +1157,18 @@ impl KvRouter {
             );
         }
 
+        let classifier_replica_bus = if kv_router_config.router_replica_sync {
+            let bus = EventPlaneTopicBus::new(
+                endpoint.clone(),
+                DEFAULT_RCVHWM,
+                cancellation_token.clone(),
+            )
+            .context("create the request classifier replica bus")?;
+            Some(Arc::new(bus) as Arc<dyn ReplicaBus>)
+        } else {
+            None
+        };
+
         // Inbound lifecycle events start only now that their consumer can
         // release bookings.
         replica_ingress.start().await?;
@@ -1178,6 +1194,7 @@ impl KvRouter {
             shared_cache,
             teardown_task_guard: None,
             session_prefix_index,
+            classifier_replica_bus,
         })
     }
 
@@ -1204,7 +1221,7 @@ impl KvRouter {
     /// Cached per-rank capacity and registration state for this router's classifier.
     pub fn request_classifier_context(&self) -> RequestClassifierContext {
         let workers = self.workers_with_configs.clone();
-        RequestClassifierContext::new(self.block_size, move || {
+        let ctx = RequestClassifierContext::new(self.block_size, move || {
             workers
                 .borrow()
                 .iter()
@@ -1216,7 +1233,11 @@ impl KvRouter {
                     })
                 })
                 .collect()
-        })
+        });
+        match &self.classifier_replica_bus {
+            Some(bus) => ctx.with_replica_bus(Arc::clone(bus)),
+            None => ctx,
+        }
     }
 
     pub(crate) fn begin_request_lifecycle(

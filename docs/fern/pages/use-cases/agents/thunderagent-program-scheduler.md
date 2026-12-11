@@ -78,7 +78,17 @@ Set `non_tool_retention_seconds` for workloads where users usually wait longer t
 
 The default hold timeout permits waits of roughly 30 minutes under pressure. Set client deadlines to match the workload's acceptable wait. A held turn still spends its policy class's waiting budget: a class with controlled delay rejects it at its due time, so give agentic traffic a class without a budget or with one longer than the hold timeout. Router policy classes and queues still apply to every turn; the gate only decides when a queued turn may leave.
 
-Program state is local to each frontend's router instance. This is not a cluster-wide admission budget; keep a session's turns on the same frontend when using multiple replicas. The native plugin has been exercised with aggregated vLLM workers. Standalone EPP and disaggregated deployment guidance are outside this example.
+Program state is local to each frontend's router instance unless `--router-replica-sync` is set. Without the flag, keep a session's turns on the same frontend when using multiple replicas.
+
+With `--router-replica-sync`, each frontend sends the program changes it decides to the other frontends that route the same endpoint and applies theirs: where a program runs, its token footprint, a pause or a resume, and the end of a session. It does not send what every frontend reaches without being told: a regular retention expiry, and a worker leaving its view. A frontend gathers its changes for up to one millisecond and sends them together, which delays a change by up to a millisecond. A session's next turn then keeps its worker and its step count on whichever frontend it reaches, and each frontend sizes room from the programs of the whole fleet. Setting the flag changes ThunderAgent's behavior on a deployment that already runs both.
+
+Replication is best-effort. It is not a strict cluster-wide admission budget, and it has these limits:
+
+- A frontend that starts or restarts has an empty ledger and learns a program only when that program next changes. Until then it sizes room without the programs it has not heard of, and a session it has not heard of starts there as a new program. The window lasts at most `session_retention_seconds`.
+- A lost update is not repaired. The next change to the same program replaces it. A program whose turn is in flight on another frontend expires `session_retention_seconds` after the last update about it, so a frontend that exits mid-turn does not hold room indefinitely.
+- Each frontend queues and holds its own turns. A session's turns run one at a time on each frontend, not across the fleet, and `max_tracked_requests` applies to each frontend.
+
+The native plugin has been exercised with aggregated vLLM workers. Standalone EPP and disaggregated deployment guidance are outside this example.
 
 The native plugin's classifier and worker selector register together in Dynamo's builtin catalog. It does not expose the Python prototype's soft-demotion controls, priority boosts, host-cache budget, or separate status endpoints described in [ThunderAgent Python Router](thunderagent-python-router.md).
 
