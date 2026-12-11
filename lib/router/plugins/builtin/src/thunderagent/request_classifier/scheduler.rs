@@ -418,16 +418,14 @@ impl State {
         self.next_sequence = self.next_sequence.max(version.sequence.saturating_add(1));
         self.expire_tombstones(now);
 
-        // Each map is read once for the session id, under the ledger lock.
-        let held = self
-            .programs
-            .get(&session_id)
-            .map(|program| (program.version, program.booked_charge));
+        // Each map is read once for the session id, under the ledger lock: the program found
+        // here is the one the record changes below.
+        let held = self.programs.get_mut(&session_id);
         let tombstone = self
             .tombstones
             .get(session_id.as_str())
             .map(|(version, _)| *version);
-        let current_version = held.map(|(version, _)| version).max(tombstone);
+        let current_version = held.as_ref().map(|program| program.version).max(tombstone);
         if current_version.is_some_and(|current| version <= current) {
             return false;
         }
@@ -436,7 +434,7 @@ impl State {
         if !self.dirty_programs.is_empty() {
             self.dirty_programs.remove(&session_id);
         }
-        let charge_before = held.and_then(|(_, charge)| charge);
+        let charge_before = held.as_ref().and_then(|program| program.booked_charge);
         let next_expiry = self.next_retention_expiry;
         let queued = self.queued.contains_key(&session_id);
 
@@ -489,8 +487,12 @@ impl State {
                 };
                 // A program this router already holds is changed where it stands, so its
                 // charge and its index entries move only when the record moves them.
-                let charge_after = match self.update_program_inner(&session_id, false, apply) {
-                    Some(((), charge)) => charge,
+                let charge_after = match held {
+                    Some(program) => {
+                        let ((), before, after) = change_program(&self.config, program, apply);
+                        self.rebook(&session_id, before, after);
+                        after.charge
+                    }
                     None => {
                         let mut program = Program::new(token_total);
                         apply(&mut program);
@@ -1108,36 +1110,32 @@ impl State {
         update: impl FnOnce(&mut Program) -> R,
     ) -> Option<(R, Option<(WorkerWithDpRank, usize)>)> {
         let program = self.programs.get_mut(session_id)?;
-        let before = program.booked_charge;
-        let indexed_before = indexed_worker(program);
-        let marked_before = program.marked_for_pause;
-        let paused_before = program.lifecycle == ProgramLifecycle::Paused;
-        let result = update(program);
-        let after = program_charge(&self.config, program);
-        program.booked_charge = after;
-        let indexed_after = indexed_worker(program);
-        let paused = program.lifecycle == ProgramLifecycle::Paused;
-        let marked_after = program.marked_for_pause;
-
-        self.marked_for_pause =
-            self.marked_for_pause - usize::from(marked_before) + usize::from(marked_after);
-        if before != after {
-            self.subtract_charge(before);
-            self.add_charge(after);
-        }
-        if indexed_before != indexed_after {
-            self.unindex(indexed_before, session_id);
-            self.index(indexed_after, session_id);
-        }
-        if paused && !paused_before {
-            self.paused_programs.insert(session_id.to_owned());
-        } else if paused_before && !paused {
-            self.paused_programs.remove(session_id);
-        }
+        let (result, before, after) = change_program(&self.config, program, update);
+        self.rebook(session_id, before, after);
         if announce {
             self.mark_dirty(session_id);
         }
-        Some((result, after))
+        Some((result, after.charge))
+    }
+
+    /// Moves the charges, indexes, and counts from what they held for a program to what the
+    /// program is after a change.
+    fn rebook(&mut self, session_id: &str, before: Booking, after: Booking) {
+        self.marked_for_pause =
+            self.marked_for_pause - usize::from(before.marked) + usize::from(after.marked);
+        if before.charge != after.charge {
+            self.subtract_charge(before.charge);
+            self.add_charge(after.charge);
+        }
+        if before.indexed != after.indexed {
+            self.unindex(before.indexed, session_id);
+            self.index(after.indexed, session_id);
+        }
+        if after.paused && !before.paused {
+            self.paused_programs.insert(session_id.to_owned());
+        } else if before.paused && !after.paused {
+            self.paused_programs.remove(session_id);
+        }
     }
 
     /// Queues `session_id`'s program, or its removal, for the peer routers. A program that
@@ -1581,6 +1579,41 @@ impl State {
             program.assigned_worker = worker;
         });
     }
+}
+
+/// What the ledger's charges, indexes, and counts hold for one program.
+#[derive(Clone, Copy)]
+struct Booking {
+    charge: Option<(WorkerWithDpRank, usize)>,
+    indexed: Option<WorkerWithDpRank>,
+    marked: bool,
+    paused: bool,
+}
+
+impl Booking {
+    fn of(program: &Program) -> Self {
+        Self {
+            charge: program.booked_charge,
+            indexed: indexed_worker(program),
+            marked: program.marked_for_pause,
+            paused: program.lifecycle == ProgramLifecycle::Paused,
+        }
+    }
+}
+
+/// Changes `program` and books its new charge on it. Returns the update's result with what
+/// the ledger held for the program before and must hold after, for [`State::rebook`]. Taking
+/// the program, not its session id, lets a caller that has already found it change it without
+/// a second lookup.
+fn change_program<R>(
+    config: &ThunderAgentConfig,
+    program: &mut Program,
+    update: impl FnOnce(&mut Program) -> R,
+) -> (R, Booking, Booking) {
+    let before = Booking::of(program);
+    let result = update(program);
+    program.booked_charge = program_charge(config, program);
+    (result, before, Booking::of(program))
 }
 
 fn program_charge(
