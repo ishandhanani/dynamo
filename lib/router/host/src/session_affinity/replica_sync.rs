@@ -191,6 +191,11 @@ async fn recover_bindings_from_workers(
         .await?;
         let mut replies = std::pin::pin!(replies);
         while let Some((worker_id, sessions)) = replies.next().await {
+            // Nothing to apply now or later: an empty answer from an undiscovered worker
+            // must not keep the late-apply task waiting for it.
+            if sessions.is_empty() {
+                continue;
+            }
             if discovered.contains(worker_id) {
                 applied += apply_worker_sessions(table, worker_id, sessions).await;
             } else {
@@ -864,6 +869,51 @@ mod tests {
 
         recorded.register_worker().await;
         recorded.wait_for_recovered_binding(&booted).await;
+    }
+
+    /// A worker the client has not discovered may still show up, so its answer is kept for
+    /// a while. An answer with no sessions is not: there is nothing to apply later, and
+    /// nothing should wait out the grace period for it.
+    #[tokio::test]
+    async fn empty_answer_of_an_undiscovered_worker_is_not_kept() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let component = drt
+            .namespace(format!("session-affinity-empty-{}", uuid::Uuid::new_v4()))
+            .unwrap()
+            .component("workers")
+            .unwrap();
+        let client = component.endpoint("generate").client().await.unwrap();
+        let _query_endpoint = component
+            .endpoint(dynamo_state_sync::indexer::worker_kv_query_endpoint_name(1))
+            .endpoint_builder()
+            .handler(
+                Ingress::for_engine(Arc::new(RecordingWorker {
+                    worker_id: 7,
+                    indexer: Arc::new(LocalKvIndexer::new(
+                        tokio_util::sync::CancellationToken::new(),
+                        16,
+                        Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
+                        4,
+                    )),
+                    gate: None,
+                }))
+                .unwrap(),
+            )
+            .start_with_registration()
+            .await
+            .unwrap();
+
+        let table = SessionAffinity::with_config(
+            dynamo_session_affinity::host::SessionAffinityConfig::new(RECOVERY_TTL),
+        )
+        .unwrap();
+        let runtime = ReplicaSyncRuntime::start(client, &table, WorkerRecovery::BeforeServing)
+            .await
+            .unwrap();
+        assert!(runtime.recovery.is_none());
     }
 
     /// The prefill hop builds its table while it refuses requests, so that table does not
