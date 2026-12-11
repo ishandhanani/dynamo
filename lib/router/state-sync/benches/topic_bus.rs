@@ -19,19 +19,20 @@
 //! parked thread to wake. `topic_bus_cpu` reports the process's CPU time over all its
 //! threads, which is what the frame costs the host.
 //!
-//! `topic_bus_cpu` also has steady loads, in CPU time only: 2,000 and 5,000 records a second
-//! for a quarter of a second, published from a thread that sleeps between frames and whose
-//! own CPU time is left out. A turn is two records, so these are 1,000 and 2,500 turns a
-//! second on one router.
+//! `topic_bus_cpu` also has steady loads, in CPU time only: 2,000 and 5,000 records a
+//! second, published from a thread that sleeps between frames and whose own CPU time is left
+//! out. A turn is two records, so these are 1,000 and 2,500 turns a second on one router.
 //!
 //! - `paced_<rate>_records_per_s/1_record_frames`: every record is its own frame, as a
 //!   plugin that sends each change at once does.
-//! - `paced_<rate>_records_per_s/1ms_batches`: the same records in one frame each
-//!   millisecond, two or five to a frame, as a 1 ms batch window makes them.
+//! - `paced_<rate>_records_per_s/<window>ms_batches`: the same records in one frame each
+//!   1, 5, or 10 milliseconds, as a batch window of that length makes them. At 2,000 records
+//!   a second that is 2, 10, or 20 records to a frame.
 //!
-//! A frame costs more the longer the ends have been idle before it, since more of them have
-//! parked. So halving the frames by batching does not halve the CPU: read the per-record
-//! throughput of each pair.
+//! A paced run lasts at least a quarter second and sends at least 250 frames, so the cases
+//! differ in length: compare their throughput, which is records per CPU second, across the
+//! cases of one rate. What a frame costs depends on how long the ends were idle before it,
+//! so the CPU does not simply follow the frame count.
 //!
 //! Both ends share one runtime thread. A router pays the publishing half once per frame it
 //! sends, and the delivery half once per frame each of its peers sends; the bench does not
@@ -57,11 +58,17 @@ const FRAME_BYTES: usize = 110;
 /// The frames queued at once in the loaded case: well under the ZMQ high-water marks, so no
 /// frame is dropped.
 const BURST: usize = 256;
-/// The steady loads, in records a second, each kept up for this long.
+/// The steady loads, in records a second.
 const PACED_RATES: [u32; 2] = [2_000, 5_000];
+/// The least one paced run sends and lasts, whichever is more: enough that a run reads well
+/// above zero even on a CPU clock that ticks every 10 ms.
+const PACED_FRAMES: usize = 250;
 const PACED_FOR: Duration = Duration::from_millis(250);
-/// The batch window the steady loads compare against sending each record at once.
-const BATCH_WINDOW: Duration = Duration::from_millis(1);
+/// The least CPU time a paced sample reads before it is trusted.
+const MIN_CPU_READING: Duration = Duration::from_millis(50);
+/// The batch windows, in milliseconds, the steady loads compare against sending each record
+/// at once.
+const BATCH_WINDOWS_MS: [u32; 3] = [1, 5, 10];
 
 /// The CPU time this process has used, over all of its threads.
 struct ProcessCpuTime;
@@ -212,6 +219,31 @@ impl Ends {
     }
 }
 
+impl Ends {
+    /// Publishes `frames` frames `gap` apart from the calling thread, which sleeps between
+    /// them, then waits until the peer has all of them.
+    fn send_paced(&self, frame: &Bytes, frames: usize, gap: Duration) {
+        let target = self.delivered.count.load(Ordering::Relaxed) + frames;
+        let started = Instant::now();
+        for sent in 0..frames {
+            self.publisher
+                .try_publish(frame.clone())
+                .expect("the outbound queue has room at this rate");
+            // Sleep to the next frame's time, so a late wake is made up.
+            let next = started + gap * (sent as u32 + 1);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.delivered.count.load(Ordering::Relaxed) < target {
+            assert!(
+                Instant::now() < deadline,
+                "every published frame should be delivered"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
 fn bench<M: Measurement>(c: &mut Criterion<M>, group: &str) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -246,8 +278,9 @@ fn bench<M: Measurement>(c: &mut Criterion<M>, group: &str) {
     group.finish();
 }
 
-/// Steady loads, in CPU time: each of `PACED_RATES` for `PACED_FOR`, with every record its
-/// own frame and with the records of each `BATCH_WINDOW` in one frame. The bench thread
+/// Steady loads, in CPU time: at least `PACED_FRAMES` frames over at least `PACED_FOR` at
+/// each of `PACED_RATES`, with every record its own frame and with the records of each of
+/// `BATCH_WINDOWS_MS` in one frame. The bench thread
 /// publishes and sleeps between frames, and its own CPU time is left out: what is reported
 /// is the runtime worker thread both ends run on, and ZMQ's I/O threads.
 fn paced(c: &mut Criterion<ProcessCpuTime>) {
@@ -262,46 +295,42 @@ fn paced(c: &mut Criterion<ProcessCpuTime>) {
     group
         .sampling_mode(SamplingMode::Flat)
         .warm_up_time(Duration::from_millis(500))
-        .measurement_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_millis(500))
         .sample_size(10);
     for rate in PACED_RATES {
-        let records = (rate as f64 * PACED_FOR.as_secs_f64()) as usize;
-        let per_window = (rate as f64 * BATCH_WINDOW.as_secs_f64()) as usize;
-        group.throughput(Throughput::Elements(records as u64));
-        for (label, records_per_frame) in [("1_record_frames", 1), ("1ms_batches", per_window)] {
+        let unbatched = ("1_record_frames".to_owned(), 1);
+        let batched = BATCH_WINDOWS_MS.map(|window_ms| {
+            let per_window = (rate * window_ms / 1_000) as usize;
+            (format!("{window_ms}ms_batches"), per_window)
+        });
+        for (label, records_per_frame) in std::iter::once(unbatched).chain(batched) {
             // A frame of several records is their array: a byte of header, then the records.
             let frame = Bytes::from(vec![0u8; 1 + records_per_frame * (FRAME_BYTES - 1)]);
-            let frames = records / records_per_frame;
-            let gap = PACED_FOR / frames as u32;
+            let gap = Duration::from_secs(1) * records_per_frame as u32 / rate;
+            let frames = PACED_FRAMES.max((PACED_FOR.as_secs_f64() / gap.as_secs_f64()) as usize);
+            group.throughput(Throughput::Elements((frames * records_per_frame) as u64));
             group.bench_function(
                 BenchmarkId::new(format!("paced_{rate}_records_per_s"), label),
                 |b| {
                     b.iter_custom(|runs| {
                         let (process, pacing) = (ProcessCpuTime::now(), thread_cpu_time());
-                        for _ in 0..runs {
-                            let target = ends.delivered.count.load(Ordering::Relaxed) + frames;
-                            let started = Instant::now();
-                            for sent in 0..frames {
-                                ends.publisher
-                                    .try_publish(frame.clone())
-                                    .expect("the outbound queue has room at this rate");
-                                // Sleep to the next frame's time, so a late wake is made up.
-                                let next = started + gap * (sent as u32 + 1);
-                                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                        // A coarse CPU clock can read zero over a short or cheap load, so the
+                        // load is repeated until the reading is several ticks, and the reading
+                        // is averaged over the repeats.
+                        let mut repeats = 0;
+                        loop {
+                            for _ in 0..runs {
+                                ends.send_paced(&frame, frames, gap);
                             }
-                            let deadline = Instant::now() + Duration::from_secs(10);
-                            while ends.delivered.count.load(Ordering::Relaxed) < target {
-                                assert!(
-                                    Instant::now() < deadline,
-                                    "every published frame should be delivered"
-                                );
-                                std::thread::sleep(Duration::from_micros(200));
+                            repeats += 1;
+                            let pacing = thread_cpu_time().saturating_sub(pacing);
+                            let transport = ProcessCpuTime::now()
+                                .saturating_sub(process)
+                                .saturating_sub(pacing);
+                            if transport >= MIN_CPU_READING {
+                                break transport / repeats;
                             }
                         }
-                        let pacing = thread_cpu_time().saturating_sub(pacing);
-                        ProcessCpuTime::now()
-                            .saturating_sub(process)
-                            .saturating_sub(pacing)
                     })
                 },
             );
