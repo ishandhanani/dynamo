@@ -915,6 +915,24 @@ mod tests {
 
     const TEST_SUBJECT: &str = "replica_bus_test_events";
 
+    /// Waits until `topic` has `expected` publishers registered under `endpoint`.
+    async fn wait_for_publishers(
+        drt: &DistributedRuntime,
+        endpoint: &Endpoint,
+        topic: &str,
+        expected: usize,
+    ) {
+        let query =
+            DiscoveryQuery::EventChannels(EventChannelQuery::endpoint_topic(endpoint.id(), topic));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while drt.discovery().list(query.clone()).await.unwrap().len() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("`{topic}` should have {expected} publishers in discovery"));
+    }
+
     #[test]
     fn direct_sync_is_selected_only_for_unbrokered_zmq() {
         assert!(should_use_direct_sync(EventTransportKind::Zmq, true));
@@ -1192,7 +1210,7 @@ mod tests {
 
                 const PLUGIN_TOPIC: &str = "plugin.thunderagent.programs.v1";
                 let (pub_a, mut sub_a) = bus_a.open_channel(PLUGIN_TOPIC).unwrap().split();
-                let (_pub_b, mut sub_b) = bus_b.open_channel(PLUGIN_TOPIC).unwrap().split();
+                let (pub_b, mut sub_b) = bus_b.open_channel(PLUGIN_TOPIC).unwrap().split();
                 // C keeps the subscriber alone: its topic stays open without the publisher.
                 let (pub_c, mut sub_c) = bus_c.open_channel(PLUGIN_TOPIC).unwrap().split();
                 drop(pub_c);
@@ -1201,17 +1219,8 @@ mod tests {
                     Err(ReplicaBusError::DuplicateTopic(_))
                 ));
 
-                let query = DiscoveryQuery::EventChannels(EventChannelQuery::endpoint_topic(
-                    endpoint.id(),
-                    PLUGIN_TOPIC,
-                ));
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while drt.discovery().list(query.clone()).await.unwrap().len() < 2 {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("both topic bus publishers should register in discovery");
+                // A and B publish; C gave its publisher up with the half it dropped.
+                wait_for_publishers(&drt, &endpoint, PLUGIN_TOPIC, 2).await;
 
                 let received = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
@@ -1240,15 +1249,40 @@ mod tests {
                 .await
                 .expect("bus C should receive on its subscriber alone");
                 assert_eq!(received.payload, Bytes::from_static(b"program-v1"));
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), sub_a.recv())
-                        .await
-                        .is_err()
-                );
 
-                // Shutting a bus down leaves the token it was given alone, and cancelling that
-                // token closes the bus.
+                // A is not sent its own frames: the first thing its subscriber sees is B's
+                // frame, though A's own were all published before it.
+                let received = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let _ = pub_b.try_publish(Bytes::from_static(b"from-b"));
+                        if let Ok(Some(InboundItem::Message(env))) =
+                            tokio::time::timeout(Duration::from_millis(25), sub_a.recv()).await
+                        {
+                            break env;
+                        }
+                    }
+                })
+                .await
+                .expect("bus A should receive bus B's frame");
+                assert_eq!(received.payload, Bytes::from_static(b"from-b"));
+
+                // Closing a topic takes its publisher out of discovery and frees the name on
+                // that bus, so the topic can be opened again.
+                drop((pub_b, sub_b));
+                wait_for_publishers(&drt, &endpoint, PLUGIN_TOPIC, 1).await;
+                let _reopened = bus_b
+                    .open_channel(PLUGIN_TOPIC)
+                    .expect("a closed topic can be reopened");
+                wait_for_publishers(&drt, &endpoint, PLUGIN_TOPIC, 2).await;
+
+                // Shutting a bus down closes its topics, leaves the token it was given alone,
+                // and refuses new topics. Cancelling that token closes the bus too.
                 bus_a.shutdown_now();
+                wait_for_publishers(&drt, &endpoint, PLUGIN_TOPIC, 1).await;
+                assert!(matches!(
+                    pub_a.try_publish(Bytes::from_static(b"late")),
+                    Err(ReplicaPublishError::Closed)
+                ));
                 assert!(!root_a.is_cancelled());
                 assert!(matches!(
                     bus_a.open_channel("plugin.other.v1"),
