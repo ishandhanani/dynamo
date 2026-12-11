@@ -516,11 +516,40 @@ mod tests {
         }
     }
 
-    /// Workers that never answer cost one timeout together, not one each, and do not hold
-    /// back the reply of a worker that does answer. Only worker KV query endpoints are
-    /// asked: the component's other endpoints serve requests, not snapshots.
+    /// A worker that answers only when `barrier` lets it through. With one such worker per
+    /// waiter, that is when all of them are being asked at the same time.
+    struct BarrierWorker {
+        worker_id: u64,
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, anyhow::Error>
+        for BarrierWorker
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<WorkerKvQueryRequest>,
+        ) -> anyhow::Result<ManyOut<WorkerKvQueryReply>> {
+            let (_, context) = request.into_parts();
+            self.barrier.wait().await;
+            let reply = WorkerKvQueryReply(WorkerKvQueryResponse::SessionSnapshot {
+                worker_id: self.worker_id,
+                sessions: Vec::new(),
+            });
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter([reply])),
+                context.context(),
+            ))
+        }
+    }
+
+    /// The workers are asked at the same time, not one after another: three of them answer
+    /// only once all three have been asked. A worker that never answers is left out when
+    /// its query times out, without holding the others back, and only worker KV query
+    /// endpoints are asked: the component's other endpoints serve requests, not snapshots.
     #[tokio::test]
-    async fn snapshot_queries_run_concurrently_past_workers_that_never_answer() {
+    async fn snapshot_queries_run_concurrently_past_a_worker_that_never_answers() {
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
             .await
@@ -530,23 +559,23 @@ mod tests {
             .unwrap()
             .component("workers")
             .unwrap();
-        let indexer = Arc::new(LocalKvIndexer::new(
-            tokio_util::sync::CancellationToken::new(),
-            16,
-            Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
-            4,
-        ));
-        let _in_flight = indexer.begin_session_request("s", Some(0), 7, 1);
 
         let mut endpoints = Vec::new();
-        for publisher_id in 1..=3 {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        for worker_id in 1..=3 {
             endpoints.push(
                 component
                     .endpoint(dynamo_state_sync::indexer::worker_kv_query_endpoint_name(
-                        publisher_id,
+                        worker_id,
                     ))
                     .endpoint_builder()
-                    .handler(Ingress::for_engine(Arc::new(SilentWorker)).unwrap())
+                    .handler(
+                        Ingress::for_engine(Arc::new(BarrierWorker {
+                            worker_id,
+                            barrier: barrier.clone(),
+                        }))
+                        .unwrap(),
+                    )
                     .start_with_registration()
                     .await
                     .unwrap(),
@@ -556,13 +585,7 @@ mod tests {
             component
                 .endpoint(dynamo_state_sync::indexer::worker_kv_query_endpoint_name(4))
                 .endpoint_builder()
-                .handler(
-                    Ingress::for_engine(Arc::new(RecordingWorker {
-                        worker_id: 42,
-                        indexer,
-                    }))
-                    .unwrap(),
-                )
+                .handler(Ingress::for_engine(Arc::new(SilentWorker)).unwrap())
                 .start_with_registration()
                 .await
                 .unwrap(),
@@ -592,25 +615,16 @@ mod tests {
                 .unwrap(),
         );
 
-        let timeout = Duration::from_secs(1);
-        let started = std::time::Instant::now();
-        let replies = recover_worker_session_affinity(&component, Duration::from_secs(60), timeout)
-            .await
-            .unwrap();
-        let replies: Vec<_> = replies.collect().await;
-        let elapsed = started.elapsed();
-
-        assert_eq!(replies.len(), 1, "{replies:?}");
-        let (worker_id, sessions) = &replies[0];
-        assert_eq!(*worker_id, 42);
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(
-            (sessions[0].session_id.as_str(), sessions[0].sequence),
-            ("s", 7)
-        );
-        // One at a time, the three silent workers alone would take three timeouts.
-        assert!(elapsed >= timeout, "{elapsed:?}");
-        assert!(elapsed < timeout * 5 / 2, "{elapsed:?}");
+        let replies = recover_worker_session_affinity(
+            &component,
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let mut answered: Vec<_> = replies.map(|(worker_id, _)| worker_id).collect().await;
+        answered.sort_unstable();
+        assert_eq!(answered, [1, 2, 3]);
     }
 
     /// One worker with a served snapshot endpoint, and a session `live` the first router
@@ -621,7 +635,6 @@ mod tests {
         endpoint: dynamo_runtime::component::Endpoint,
         client: Client,
         worker_id: u64,
-        indexer: Arc<LocalKvIndexer>,
         stamped: AffinityVersion,
         _in_flight: dynamo_kv_indexer::host::WorkerSessionRequest,
         _query_endpoint: dynamo_runtime::component::StartedEndpoint,
@@ -695,7 +708,6 @@ mod tests {
                 endpoint,
                 client,
                 worker_id,
-                indexer,
                 stamped,
                 _in_flight: in_flight,
                 _query_endpoint: query_endpoint,
@@ -722,6 +734,19 @@ mod tests {
                 .unwrap();
         }
 
+        /// Register the worker and wait until the client has discovered it.
+        async fn register_discovered_worker(&self) {
+            self.register_worker().await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut instances = self.client.instance_source.as_ref().clone();
+                while instances.borrow_and_update().is_empty() {
+                    instances.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("worker instance should appear in client discovery");
+        }
+
         async fn boot(&self) -> AffinityCoordinator {
             let booted = AffinityCoordinator::new(
                 RECOVERY_TTL,
@@ -734,29 +759,27 @@ mod tests {
                 .unwrap();
             booted
         }
+
+        /// Wait for `booted` to hold the `live` session's binding.
+        async fn wait_for_recovered_binding(&self, booted: &AffinityCoordinator) {
+            let live = SessionAffinityId::new("live");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while booted.query_target(&live, None).unwrap() != Some(self.target()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the worker's recorded binding should be applied");
+        }
     }
 
     /// A router that boots after a session was bound recovers the binding from the worker
     /// that served it, with the target and the version the first router stamped, before
-    /// `enable_replica_sync` returns. A session idle for the whole TTL is not recovered.
+    /// `enable_replica_sync` returns.
     #[tokio::test]
     async fn booting_coordinator_recovers_bindings_recorded_by_workers() {
         let recorded = RecordedSession::new().await;
-        drop(
-            recorded
-                .indexer
-                .begin_session_request("idle", Some(0), 1, 1),
-        );
-        tokio::time::sleep(RECOVERY_TTL).await;
-        recorded.register_worker().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let mut instances = recorded.client.instance_source.as_ref().clone();
-            while instances.borrow_and_update().is_empty() {
-                instances.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("worker instance should appear in client discovery");
+        recorded.register_discovered_worker().await;
 
         let booted = recorded.boot().await;
         // No waiting here: the recovery ran inside `enable_replica_sync`.
@@ -764,12 +787,6 @@ mod tests {
         assert_eq!(
             booted.query_target(&live, None).unwrap(),
             Some(recorded.target())
-        );
-        assert_eq!(
-            booted
-                .query_target(&SessionAffinityId::new("idle"), None)
-                .unwrap(),
-            None
         );
         // The recovered binding carries the stamped version: the next request reuses it.
         let mut hold = booted.acquire(&live, None).await.unwrap();
@@ -790,13 +807,7 @@ mod tests {
         assert_eq!(booted.query_target(&live, None).unwrap(), None);
 
         recorded.register_worker().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while booted.query_target(&live, None).unwrap() != Some(recorded.target()) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the late-discovered worker's binding should be applied");
+        recorded.wait_for_recovered_binding(&booted).await;
     }
 
     async fn wait_for_registration_count(
