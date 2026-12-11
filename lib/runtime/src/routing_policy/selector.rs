@@ -20,7 +20,8 @@ pub trait InstanceSelector: Send + Sync {
     /// reserves the chosen instance.
     fn reads_active_requests(&self) -> bool;
 
-    /// Whether selection reads keyed engine-reported scalar metrics from occupancy state.
+    /// Whether selection reads keyed engine-reported scalar metrics from
+    /// [`super::experimental::WorkerMetricsStore`].
     fn reads_worker_metrics(&self) -> bool {
         false
     }

@@ -96,14 +96,14 @@ where
             });
         }
         let device_type = self.device_type_lookup();
+        let metrics = self.worker_metrics.as_deref();
         if !selector.reads_active_requests() {
             let instance_id = if selector.reads_worker_metrics() {
-                let state = self.occupancy_state()?;
                 selector.select_instance_with_metrics(
                     candidates,
                     &|_| 0,
                     &device_type,
-                    &|id, key| state.worker_metric(id, key),
+                    &|id, key| metrics.and_then(|store| store.get(id, key)),
                     false,
                 )
             } else {
@@ -124,7 +124,7 @@ where
                     candidates,
                     active_requests,
                     &device_type,
-                    &|id, key| state.worker_metric(id, key),
+                    &|id, key| metrics.and_then(|store| store.get(id, key)),
                     false,
                 )
                 .ok_or_else(|| self.empty_free_pool_error(&routing_instances))

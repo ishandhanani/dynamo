@@ -49,8 +49,6 @@ impl OccupancySelection {
 #[derive(Debug, Default)]
 pub struct RoutingOccupancyState {
     counts: DashMap<u64, Arc<AtomicU64>>,
-    /// Keyed by metric name first so reads borrow `&str` without allocating.
-    worker_metrics: DashMap<String, DashMap<u64, Arc<AtomicU64>>>,
     discovered: parking_lot::RwLock<HashSet<u64>>,
     admission_lock: parking_lot::Mutex<()>,
 }
@@ -143,34 +141,6 @@ impl RoutingOccupancyState {
             .unwrap_or(0)
     }
 
-    /// Register a lock-free engine-reported scalar metric handle for `worker_id` under `name`.
-    pub fn register_worker_metric(
-        &self,
-        worker_id: u64,
-        name: impl Into<String>,
-        handle: Arc<AtomicU64>,
-    ) {
-        self.worker_metrics
-            .entry(name.into())
-            .or_default()
-            .insert(worker_id, handle);
-    }
-
-    /// Remove all engine-reported metric handles registered for `worker_id`.
-    pub fn unregister_worker_metrics(&self, worker_id: u64) {
-        for entry in self.worker_metrics.iter() {
-            entry.value().remove(&worker_id);
-        }
-    }
-
-    /// Read the latest engine-reported scalar metric named `key` for `worker_id`, if registered.
-    pub fn worker_metric(&self, worker_id: u64, key: &str) -> Option<u64> {
-        self.worker_metrics
-            .get(key)?
-            .get(&worker_id)
-            .map(|handle| handle.load(Ordering::Relaxed))
-    }
-
     /// Reconcile discovery eligibility without discarding guard-owned accounting.
     pub(crate) fn retain(&self, worker_ids: &[u64]) {
         let _admission = self.admission_lock.lock();
@@ -238,7 +208,7 @@ impl Drop for OccupancyReservation {
 }
 
 /// Get or create the shared routing occupancy state for an endpoint.
-pub async fn get_or_create_routing_occupancy_state(
+pub(crate) async fn get_or_create_routing_occupancy_state(
     endpoint: &Endpoint,
 ) -> Arc<RoutingOccupancyState> {
     let drt = endpoint.drt();

@@ -1036,6 +1036,31 @@ worker_selection:
         .resolve_plugins(&router_config.kv_router_config)
         .unwrap();
 
+    // Without the opt-in env var, a policy declaring WORKER_METRICS must be rejected.
+    let err =
+        dynamo_router_host::plugins::push_router_options_for_policy::<ActionFrame, ActionResponse>(
+            &RouterPluginBuilder::new(plugins.clone()),
+            dynamo_router_protocol::WorkerType::Aggregated,
+            &router_config.kv_router_config,
+            "policy",
+            "direct-action-worker-metric",
+        )
+        .err()
+        .expect("WORKER_METRICS policy must require DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS=1");
+    assert!(
+        err.to_string()
+            .contains("DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS"),
+        "unexpected error: {err}"
+    );
+
+    // SAFETY: only this test in the `direct_engines` binary touches this env var.
+    unsafe {
+        std::env::set_var(
+            dynamo_runtime::config::environment_names::router::DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS,
+            "1",
+        );
+    }
+
     let load_a = Arc::new(std::sync::atomic::AtomicU64::new(250));
     let load_b = Arc::new(std::sync::atomic::AtomicU64::new(15));
     let load_a_for_factory = load_a.clone();

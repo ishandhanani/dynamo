@@ -13,6 +13,9 @@ use crate::{
     protocols::maybe_error::MaybeError,
     routing_policy::{
         InstanceSelector, ModeSelectors, RoutingOccupancyState,
+        experimental::{
+            WorkerMetricsStore, get_or_create_worker_metrics_store, worker_metrics_enabled,
+        },
         get_or_create_routing_occupancy_state,
     },
     traits::DistributedRuntimeProvider,
@@ -98,6 +101,9 @@ where
 
     /// Shared request occupancy state, present when the mode or a selector reads in-flight counts.
     occupancy_state: Option<Arc<RoutingOccupancyState>>,
+
+    /// Shared per-endpoint worker metrics store, present when a selector reads worker metrics.
+    worker_metrics: Option<Arc<WorkerMetricsStore>>,
 
     /// Optional cache index for direct multimodal embedding cache lookups.
     /// Read only by `RouterMode::DeviceAwareWeighted`, before its selector runs.
@@ -311,10 +317,21 @@ where
         }
 
         let occupancy_state = if router_mode.requires_occupancy()
-            || selectors.iter().any(|(_, selector)| {
-                selector.reads_active_requests() || selector.reads_worker_metrics()
-            }) {
+            || selectors
+                .iter()
+                .any(|(_, selector)| selector.reads_active_requests())
+        {
             Some(get_or_create_routing_occupancy_state(&client.endpoint).await)
+        } else {
+            None
+        };
+
+        let worker_metrics = if worker_metrics_enabled()
+            && selectors
+                .iter()
+                .any(|(_, selector)| selector.reads_worker_metrics())
+        {
+            Some(get_or_create_worker_metrics_store(&client.endpoint).await)
         } else {
             None
         };
@@ -342,6 +359,7 @@ where
             response_timeout: response_inactivity_timeout(),
             establish_timeout: response_stream_establish_timeout(),
             occupancy_state,
+            worker_metrics,
             multimodal_cache_indexer,
             multimodal_cache_key_extractor,
             _phantom: PhantomData,

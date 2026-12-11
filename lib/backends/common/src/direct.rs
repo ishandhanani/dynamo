@@ -40,12 +40,14 @@ use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::{Instance, TransportType};
 use dynamo_runtime::discovery::DiscoveryInstance;
+use dynamo_runtime::pipeline::experimental::{
+    WorkerMetricsStore, get_or_create_worker_metrics_store, worker_metrics_enabled,
+};
 use dynamo_runtime::pipeline::network::StreamPrologueError;
 use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 use dynamo_runtime::pipeline::{
     AddressedRequest, AsyncEngine, AsyncEngineContextProvider, Context, Error, ManyIn, ManyOut,
-    ResponseStream, RoutingOccupancyState, SingleIn, StreamingDispatch,
-    get_or_create_routing_occupancy_state,
+    ResponseStream, SingleIn, StreamingDispatch,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::future::BoxFuture;
@@ -406,8 +408,8 @@ struct DirectEngineHost {
 struct HostedEngine {
     engine: EngineKind,
     registered: Vec<DiscoveryInstance>,
-    /// Occupancy state where this engine registered worker metric handles, if any.
-    worker_metrics: Option<Arc<RoutingOccupancyState>>,
+    /// Per-endpoint worker metrics store where this engine registered handles, if any.
+    worker_metrics: Option<Arc<WorkerMetricsStore>>,
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
     /// migrates; see `EngineAdapter::with_engine_cleanup`. Nothing observes it
@@ -455,20 +457,22 @@ impl DirectEngineHost {
                     .insert(self.instance_id, adapter);
             }
             EngineKind::Action(action) => {
-                let metrics = action.worker_metrics();
-                if !metrics.is_empty() {
-                    let component_name = config
-                        .disaggregation_mode
-                        .registration_component(&config.component);
-                    if let Ok(ns) = self.drt.namespace(&config.namespace)
-                        && let Ok(component) = ns.component(component_name)
-                    {
-                        let ep = component.endpoint(&config.endpoint);
-                        let state = get_or_create_routing_occupancy_state(&ep).await;
-                        for (name, handle) in metrics {
-                            state.register_worker_metric(self.instance_id, name, handle);
+                if worker_metrics_enabled() {
+                    let metrics = action.worker_metrics();
+                    if !metrics.is_empty() {
+                        let component_name = config
+                            .disaggregation_mode
+                            .registration_component(&config.component);
+                        if let Ok(ns) = self.drt.namespace(&config.namespace)
+                            && let Ok(component) = ns.component(component_name)
+                        {
+                            let ep = component.endpoint(&config.endpoint);
+                            let store = get_or_create_worker_metrics_store(&ep).await;
+                            for (name, handle) in metrics {
+                                store.register(self.instance_id, name, handle);
+                            }
+                            worker_metrics = Some(store);
                         }
-                        worker_metrics = Some(state);
                     }
                 }
                 self.dispatch
@@ -515,8 +519,8 @@ impl DirectEngineHost {
                 tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
             }
         }
-        if let Some(state) = &hosted.worker_metrics {
-            state.unregister_worker_metrics(self.instance_id);
+        if let Some(store) = &hosted.worker_metrics {
+            store.remove_worker(self.instance_id);
         }
         // Only the map `start` put this engine in: every LLM request reads
         // `adapters`, and every session open reads `actions`.

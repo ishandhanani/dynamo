@@ -72,8 +72,9 @@ pub trait ActionEngine: Send + Sync + 'static {
 
     /// Optional lock-free scalar metrics (name, atomic reading) exported by this engine (for
     /// example, `("estimated_finish_ms", ...)`). Direct hosts register them on the endpoint's
-    /// occupancy state while the engine serves so hosted pickers can read them by key in O(1)
-    /// without probing.
+    /// [`WorkerMetricsStore`](dynamo_runtime::pipeline::experimental::WorkerMetricsStore) while
+    /// the engine serves (when `DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS` is enabled) so hosted
+    /// pickers can read them by key in O(1) without probing.
     fn worker_metrics(&self) -> Vec<(&'static str, Arc<AtomicU64>)> {
         Vec::new()
     }

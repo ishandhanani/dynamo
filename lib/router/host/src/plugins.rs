@@ -157,6 +157,14 @@ pub fn push_router_options_for_policy<T, U>(
                 "configured worker-selection policy for {worker_type:?} requires KV routing"
             )
         })?;
+        if picker.inputs().contains(WorkerInputs::WORKER_METRICS)
+            && !dynamo_runtime::pipeline::experimental::worker_metrics_enabled()
+        {
+            anyhow::bail!(
+                "configured worker-selection policy for {worker_type:?} uses experimental worker metrics; set {}=1 to enable",
+                dynamo_runtime::config::environment_names::router::DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS
+            );
+        }
         options.selector_override =
             Some(Arc::new(HostedInstanceSelector(picker)) as Arc<dyn InstanceSelector>);
     }
