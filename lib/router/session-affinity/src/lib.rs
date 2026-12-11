@@ -297,12 +297,22 @@ impl Hold {
         }
     }
 
-    /// Returns `(session_id, version)` to stamp onto the outbound worker request
-    /// before dispatch, reserving a version once for initializing holds so the
-    /// worker records the same version that `commit` publishes.
-    pub fn stamp_version(&mut self) -> Option<(&str, AffinityVersion)> {
+    /// The `(session_id, version)` to stamp on the request about to be dispatched to
+    /// `dispatched`: the version [`SessionAffinity::commit`] will publish for that
+    /// dispatch, so the worker records the binding the routers end up with. A new
+    /// session's version, and the version of a `Soft` rebind to another target, are
+    /// reserved here, once, and used by the commit. `None` when the dispatch leaves the
+    /// session bound to a worker other than `dispatched`.
+    ///
+    /// The stamp and the published version differ only when a commit does not bind as
+    /// stamped: a joiner bound the initializing session first, or another request rebound
+    /// it first.
+    pub fn stamp_version(&mut self, dispatched: AffinityTarget) -> Option<(&str, AffinityVersion)> {
         match self {
-            Self::Bound { lease, .. } => Some((lease.session_id(), lease.version)),
+            Self::Bound { target, lease } => {
+                let version = lease.stamp_version(*target, dispatched)?;
+                Some((lease.session_id(), version))
+            }
             Self::Initialize(init) => init.stamp_version(),
         }
     }
@@ -628,6 +638,7 @@ impl SessionAffinity {
                             key,
                             revision: *revision,
                             version: *version,
+                            rebind_version: None,
                             active: true,
                         },
                     }))
@@ -685,6 +696,7 @@ impl SessionAffinity {
             key,
             revision,
             version,
+            rebind_version: None,
             active: true,
         };
         lease.publish(target);
@@ -1028,6 +1040,7 @@ impl AffinityInitialization {
         };
         Some((&self.session_id, version))
     }
+
     /// Bind the session to the worker the request was dispatched to.
     pub fn commit(mut self, target: AffinityTarget) -> Result<AffinityLease, AffinityError> {
         validate_bound_target(&self.session_id, target, self.requested_target)?;
@@ -1060,6 +1073,10 @@ impl AffinityInitialization {
                     key: self.key,
                     revision: self.revision,
                     version: *version,
+                    // A rebind away from the joiner's target publishes what was stamped only
+                    // when that version was reserved after the joiner took its own. An
+                    // older one would move the binding backwards, and peers would ignore it.
+                    rebind_version: self.reserved_version.filter(|reserved| reserved > version),
                     active: true,
                 },
             };
@@ -1096,6 +1113,7 @@ impl AffinityInitialization {
             key: self.key,
             revision: self.revision,
             version,
+            rebind_version: None,
             active: true,
         };
         lease.publish(target);
@@ -1143,6 +1161,8 @@ pub struct AffinityLease {
     key: SessionKey,
     revision: u64,
     version: AffinityVersion,
+    /// The version reserved for this request's `Soft` rebind, once it was stamped.
+    rebind_version: Option<AffinityVersion>,
     active: bool,
 }
 
@@ -1155,6 +1175,29 @@ impl AffinityLease {
         if let Some(inner) = self.coordinator.upgrade() {
             inner.publish_replica_update(&self.session_id, target, self.version);
         }
+    }
+
+    /// The version a dispatch to `dispatched` leaves this binding at, for the worker to
+    /// record: its current one, or, when `Soft` mode will rebind it away from `bound`, the
+    /// one reserved for that rebind. `None` when the dispatch leaves the session bound to
+    /// another worker (a fallback that keeps a ranked binding, or a dispatch `Hard` mode
+    /// rejects): that worker served one request and is not where the session lives.
+    fn stamp_version(
+        &mut self,
+        bound: AffinityTarget,
+        dispatched: AffinityTarget,
+    ) -> Option<AffinityVersion> {
+        if Self::rebound_target(bound, dispatched) == bound {
+            return (bound.worker_id == dispatched.worker_id).then_some(self.version);
+        }
+        if self.rebind_version.is_none() {
+            let inner = self.coordinator.upgrade()?;
+            if inner.mode != SessionAffinityMode::Soft {
+                return None;
+            }
+            self.rebind_version = Some(inner.next_version());
+        }
+        self.rebind_version
     }
 
     /// Move the binding from `expected` to `target` if nothing changed it since
@@ -1178,7 +1221,10 @@ impl AffinityLease {
         if *revision != self.revision || *version != self.version || *current != expected {
             return false;
         }
-        let next_version = inner.next_version();
+        let next_version = self
+            .rebind_version
+            .take()
+            .unwrap_or_else(|| inner.next_version());
         *current = target;
         *version = next_version;
         self.version = next_version;
@@ -1834,6 +1880,115 @@ mod tests {
                 t.query_target("s", None).unwrap(),
                 Some(AffinityTarget::new(2, Some(0)))
             );
+        }
+    }
+
+    /// Records every binding a table publishes, for tests that compare it with a stamp.
+    #[derive(Default)]
+    struct PublishedBindings(std::sync::Mutex<Vec<(AffinityTarget, AffinityVersion)>>);
+
+    impl PublishedBindings {
+        fn last(&self) -> (AffinityTarget, AffinityVersion) {
+            *self.0.lock().unwrap().last().expect("a published binding")
+        }
+    }
+
+    impl AffinityReplicaSink for PublishedBindings {
+        fn publish(&self, _session_id: &str, target: AffinityTarget, version: AffinityVersion) {
+            self.0.lock().unwrap().push((target, version));
+        }
+    }
+
+    fn held(table: &SessionAffinity) -> Hold {
+        let AcquireStep::Held(hold) = table.try_acquire("s", None).expect("acquire") else {
+            panic!("session must be free to hold");
+        };
+        hold
+    }
+
+    /// A joiner can bind an initializing session before or after the initializer stamps its
+    /// request. A `Soft` commit to another worker then rebinds past the joiner, and must
+    /// publish a version above the joiner's: one reserved before the join is below it, and a
+    /// peer would ignore the publish and stay on the joiner's worker.
+    #[test]
+    fn soft_rebind_past_a_joiner_never_publishes_an_older_version() {
+        let start = Instant::now();
+        let config = SessionAffinityConfig::new(TTL).with_mode(SessionAffinityMode::Soft);
+        let (ours, joined) = (AffinityTarget::new(1, None), AffinityTarget::new(2, None));
+        for stamped_before_join in [true, false] {
+            let table = SessionAffinity::with_manual_clock(config, start).expect("table");
+            let published = Arc::new(PublishedBindings::default());
+            assert!(table.enable_replication(1, published.clone()));
+
+            let mut hold = held(&table);
+            if stamped_before_join {
+                hold.stamp_version(ours).expect("stamp");
+            }
+            let joiner = table.join_initializing("s", joined).expect("join");
+            let (_, stamped) = hold.stamp_version(ours).expect("stamp");
+            let lease = table.commit(hold, ours).expect("commit");
+
+            let bindings = published.0.lock().unwrap().clone();
+            assert_eq!(bindings.len(), 2, "{bindings:?}");
+            assert_eq!((bindings[0].0, bindings[1].0), (joined, ours));
+            assert!(bindings[0].1 < bindings[1].1, "{bindings:?}");
+            // A version reserved after the join is above it, and is the one published.
+            if !stamped_before_join {
+                assert_eq!(bindings[1].1, stamped);
+            }
+            // A peer that applies both publishes follows the rebind.
+            let peer = SessionAffinity::with_manual_clock(config, start).expect("peer table");
+            for (target, version) in bindings {
+                peer.apply_replica_update("s".to_string(), target, version);
+            }
+            assert_eq!(peer.query_target("s", None).unwrap(), Some(ours));
+            drop((lease, joiner));
+        }
+    }
+
+    /// The worker records the stamp and a cold-booted router ranks workers by it, so the
+    /// stamp must be the version the commit publishes, for a new session and for a rebind.
+    #[test]
+    fn stamp_carries_the_version_commit_publishes_through_a_soft_rebind() {
+        let start = Instant::now();
+        let config = SessionAffinityConfig::new(TTL).with_mode(SessionAffinityMode::Soft);
+        let table = SessionAffinity::with_manual_clock(config, start).expect("table");
+        let published = Arc::new(PublishedBindings::default());
+        assert!(table.enable_replication(1, published.clone()));
+        let (a, b) = (
+            AffinityTarget::new(1, Some(0)),
+            AffinityTarget::new(2, Some(0)),
+        );
+
+        let mut hold = held(&table);
+        let (_, on_a) = hold.stamp_version(a).expect("stamp");
+        drop(table.commit(hold, a).expect("commit"));
+        assert_eq!(published.last(), (a, on_a));
+
+        // A dispatch to the bound worker keeps the binding's version.
+        let mut hold = held(&table);
+        assert_eq!(hold.stamp_version(a).expect("stamp").1, on_a);
+        // Selection then picks another worker: the rebind's version is reserved for the stamp.
+        let (_, on_b) = hold.stamp_version(b).expect("stamp");
+        assert!(on_b > on_a);
+        assert_eq!(hold.stamp_version(b).expect("stamp").1, on_b);
+        drop(table.commit(hold, b).expect("commit"));
+        assert_eq!(published.last(), (b, on_b));
+
+        // A fallback to another worker that keeps the ranked binding is not stamped: that
+        // worker must not report a session that is still bound elsewhere.
+        let mut hold = held(&table);
+        assert!(hold.stamp_version(AffinityTarget::new(1, None)).is_none());
+        assert_eq!(hold.stamp_version(b).expect("stamp").1, on_b);
+        drop(hold);
+
+        // What the two workers recorded recovers onto the rebound worker in either order.
+        for order in [[(a, on_a), (b, on_b)], [(b, on_b), (a, on_a)]] {
+            let booted = SessionAffinity::with_manual_clock(config, start).expect("booted table");
+            for (target, version) in order {
+                booted.apply_recovered_binding("s".to_string(), target, version, 0);
+            }
+            assert_eq!(booted.query_target("s", None).unwrap(), Some(b));
         }
     }
 

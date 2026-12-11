@@ -558,15 +558,7 @@ impl RoutingHost {
         if let Some(priority) = selection.backend_priority {
             backend_input.routing_mut().priority = Some(priority);
         }
-        if let Some((session_id, version)) = affinity.as_mut().and_then(Hold::stamp_version) {
-            backend_input.routing_mut().session_affinity = Some(
-                dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp {
-                    session_id: session_id.to_string(),
-                    sequence: version.sequence,
-                    writer_id: version.writer_id,
-                },
-            );
-        }
+        stamp_session_affinity(&mut backend_input, affinity.as_mut(), route_target(worker));
         let updated_request = context.map(|_| backend_input);
         guard.begin_dispatch(&phase_label, updated_request.content());
 
