@@ -65,11 +65,6 @@ fn session(index: usize) -> SessionContext {
     SessionContext::new(format!("session-{index}"), None, Some(false), None)
 }
 
-/// `session(index)` on its last turn.
-fn ending_session(index: usize) -> SessionContext {
-    SessionContext::new(format!("session-{index}"), None, Some(true), None)
-}
-
 /// How the ranks are filled relative to the pause threshold.
 #[derive(Clone, Copy)]
 enum Fill {
@@ -354,7 +349,9 @@ impl Ledger {
     fn last_turn(&mut self, session_index: usize) {
         let id = format!("turn-{}", self.next_request);
         self.next_request += 1;
-        let session = ending_session(session_index);
+        // `session(session_index)`, marked as its last turn.
+        let session =
+            SessionContext::new(format!("session-{session_index}"), None, Some(true), None);
         classify(self.classifier.as_mut(), &id, &session);
         self.gate.dispatched(
             &head(&id, &session),
