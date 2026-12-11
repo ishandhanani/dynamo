@@ -1130,9 +1130,9 @@ impl AffinityInitialization {
             ));
         }
         // A peer that bound this session meanwhile holds a version above the reserved one.
-        // Take a later one, as every commit did before versions were reserved, so the peer
-        // adopts this binding now rather than this router adopting the peer's when the
-        // peer's request ends. The worker's record catches up on the session's next request.
+        // Take a later one, so the peer adopts this binding now rather than this router
+        // adopting the peer's when the peer's request ends. The worker's record catches up
+        // on the session's next request.
         let version = match self.reserved_version {
             Some(reserved) if !*replica_ignored => reserved,
             _ => inner.next_version(),
@@ -2035,8 +2035,8 @@ mod tests {
         }
     }
 
-    /// Before versions were reserved, a commit always outranked a binding a peer made for
-    /// the same new session meanwhile. A reserved version must not lose that race.
+    /// A commit outranks a binding a peer made for the same new session meanwhile, even
+    /// though its own version was reserved before the peer's.
     #[test]
     fn commit_outranks_a_replica_update_ignored_while_initializing() {
         let table =
