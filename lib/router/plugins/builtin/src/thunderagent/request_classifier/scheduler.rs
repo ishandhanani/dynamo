@@ -343,9 +343,12 @@ impl State {
             } => {
                 self.tombstones.remove(&event.session_id);
                 let local_turn = self.in_flight.contains_key(&event.session_id);
-                let existing_progress = self
-                    .programs
-                    .get(&event.session_id)
+                // Progress is this router's own view of a turn. It outlives the record only
+                // while that turn is in flight here: an idle program's kept reply signal
+                // belongs to an earlier turn, not to the one the peer is reporting.
+                let existing_progress = local_turn
+                    .then(|| self.programs.get(&event.session_id))
+                    .flatten()
                     .and_then(|program| program.request_progress.clone());
                 let program = Program {
                     status,
@@ -1263,30 +1266,31 @@ impl State {
 
     /// Resolve the deadline for an idle program and clear progress when the
     /// reply can no longer qualify for shorter retention. A program whose turn is in flight
-    /// on a peer has a deadline too, counted from when the peer last reported it.
+    /// on a peer has a deadline too, counted from when the peer last reported it. The flag
+    /// says the deadline is the short one.
     fn resolve_retention_deadline(
         config: &ThunderAgentConfig,
         program: &mut Program,
         now: Instant,
-    ) -> Option<Instant> {
+    ) -> Option<(Instant, bool)> {
         let Some(acting_since) = program.acting_since else {
             return program
                 .peer_turn_since
-                .map(|since| since + config.session_retention());
+                .map(|since| (since + config.session_retention(), false));
         };
         if let (Some(retention), Some(progress)) =
             (config.non_tool_retention(), &program.request_progress)
         {
             let short_deadline = acting_since + retention;
             match progress.reply_single_choice_stop() {
-                Some(true) => return Some(short_deadline),
+                Some(true) => return Some((short_deadline, true)),
                 // The frontend can publish after Completed. Check again at the short deadline,
                 // then fall back to the normal deadline if the reply is still unknown.
-                None if now < short_deadline => return Some(short_deadline),
+                None if now < short_deadline => return Some((short_deadline, true)),
                 _ => program.request_progress = None,
             }
         }
-        Some(acting_since + config.session_retention())
+        Some((acting_since + config.session_retention(), false))
     }
 
     fn expire_retained_programs(&mut self, now: Instant) -> bool {
@@ -1303,20 +1307,24 @@ impl State {
             if self.in_flight.contains_key(session_id) || self.queued.contains_key(session_id) {
                 continue;
             }
-            let Some(deadline) = Self::resolve_retention_deadline(&self.config, program, now)
+            let Some((deadline, short)) =
+                Self::resolve_retention_deadline(&self.config, program, now)
             else {
                 continue;
             };
             if now >= deadline {
-                expired.push(session_id.clone());
+                expired.push((session_id.clone(), short));
             } else {
                 next_expiry =
                     Some(next_expiry.map_or(deadline, |next: Instant| next.min(deadline)));
             }
         }
         self.next_retention_expiry = next_expiry;
-        for session_id in &expired {
-            self.remove_program_inner(session_id, false);
+        for (session_id, short) in &expired {
+            // The regular deadline passes on every router by itself. A short one rests on a
+            // reply only this router saw, so peers are told; the record leaves with this
+            // router's next ledger event.
+            self.remove_program_inner(session_id, *short);
         }
         !expired.is_empty()
     }
@@ -1325,7 +1333,7 @@ impl State {
         if self.session_has_request(session_id) {
             return;
         }
-        let Some(deadline) = self
+        let Some((deadline, _)) = self
             .programs
             .get_mut(session_id)
             .and_then(|program| Self::resolve_retention_deadline(&self.config, program, now))
@@ -2036,6 +2044,71 @@ mod tests {
         assert_eq!(state.check("b1", &caps, expiry), go(Some(worker(1))));
         assert!(!state.programs.contains_key("p"));
         assert!(state.drain_sync_events(expiry).is_empty());
+    }
+
+    #[test]
+    fn a_peers_turn_does_not_inherit_this_routers_earlier_reply() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // Turn 1 runs here and ends with a plain stop.
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+        progress.record_single_choice_stop();
+        state.drain_sync_events(now);
+
+        // Turn 2 runs on a peer and ends in a tool call. Its record carries no reply signal,
+        // and turn 1's does not stand in for it: the program keeps its regular retention.
+        let turn_two_done = now + Duration::from_secs(1);
+        let newer = state.programs["a"].version.sequence + 1;
+        state.apply_remote_event(
+            live("a", newer, ProgramStatus::Acting, Some(worker(1)), 300),
+            turn_two_done,
+        );
+        assert!(state.programs["a"].request_progress.is_none());
+        register(&mut state, "b1", "b", 100, turn_two_done);
+        state.check("b1", &caps, turn_two_done + Duration::from_secs(5));
+        assert!(state.programs.contains_key("a"));
+    }
+
+    #[test]
+    fn a_short_retention_expiry_is_announced_and_a_regular_one_is_not() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // a's reply ends with a confirmed stop; b's finish reason never arrives.
+        let a = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+        a.record_single_choice_stop();
+        let _b = register_with_updater(&mut state, "b1", "b", 200, now);
+        state.dispatched("b1", Some(worker(1)), &caps, now);
+        complete(&mut state, "b1", worker(1), 200, &caps, now);
+        state.drain_sync_events(now);
+        register(&mut state, "c1", "c", 100, now);
+
+        // Peers cannot see the reply that earned a its short retention, so they are told.
+        let short_deadline = now + Duration::from_secs(5);
+        state.check("c1", &caps, short_deadline);
+        let events = state.drain_sync_events(short_deadline);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id, "a");
+        assert_eq!(events[0].state, ProgramWireState::Tombstone);
+
+        // b runs out its regular retention, which every router does by itself.
+        let regular_deadline = now + Duration::from_secs(30);
+        state.check("c1", &caps, regular_deadline);
+        assert!(!state.programs.contains_key("b"));
+        assert!(state.drain_sync_events(regular_deadline).is_empty());
     }
 
     #[test]
