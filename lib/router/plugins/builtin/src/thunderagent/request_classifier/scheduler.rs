@@ -266,6 +266,10 @@ pub(crate) struct State {
     tombstone_expiry: VecDeque<(Instant, Arc<str>)>,
 }
 
+/// The largest dirty set kept for the next drain. Draining a set costs its capacity, not its
+/// length, and one pause pass over a full rank leaves thousands of buckets behind.
+const DIRTY_SET_KEPT_CAPACITY: usize = 64;
+
 #[derive(Debug, Clone, Copy)]
 struct RoomCache {
     snapshot_id: u64,
@@ -359,7 +363,6 @@ impl State {
             return Vec::new();
         }
         self.expire_tombstones(now);
-        // Taken and put back, so the set keeps its capacity across drains.
         let mut dirty = std::mem::take(&mut self.dirty_programs);
         let mut events = Vec::with_capacity(dirty.len());
         for session_id in dirty.drain() {
@@ -385,7 +388,11 @@ impl State {
                 state,
             });
         }
-        self.dirty_programs = dirty;
+        // A small set is put back for its capacity. A large one would make every later drain
+        // walk and clear all of its buckets for the one or two programs a turn changes.
+        if dirty.capacity() <= DIRTY_SET_KEPT_CAPACITY {
+            self.dirty_programs = dirty;
+        }
         events
     }
 
@@ -2627,6 +2634,27 @@ mod tests {
         state.apply_remote_event(next_turn, short_deadline);
         assert!(state.programs.contains_key("a"));
         assert!(state.drain_sync_events(short_deadline).is_empty());
+    }
+
+    #[test]
+    fn a_wide_ledger_event_does_not_leave_its_dirty_set_behind() {
+        let mut state = synced(config());
+        let now = Instant::now();
+        // One event that changes many programs, as a pause pass over a full rank does.
+        for index in 0..500 {
+            state.mark_dirty(&format!("session-{index}"));
+        }
+        assert_eq!(state.drain_sync_events(now).len(), 500);
+        assert!(state.dirty_programs.capacity() <= DIRTY_SET_KEPT_CAPACITY);
+
+        // The small set of an ordinary turn is kept for the next one.
+        state.mark_dirty("a");
+        state.drain_sync_events(now);
+        let kept = state.dirty_programs.capacity();
+        assert!(kept > 0);
+        state.mark_dirty("b");
+        state.drain_sync_events(now);
+        assert_eq!(state.dirty_programs.capacity(), kept);
     }
 
     #[test]
