@@ -15,7 +15,8 @@ use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead,
 };
 use dynamo_kv_router::plugins::experimental::state_sync::{
-    ReplicaBus, StateSyncEvent, StateSyncHandle,
+    BatchPolicy, BatchedStateSyncEvent, BatchedStateSyncHandle, ReplicaBus, StateSyncEvent,
+    StateSyncHandle, encode_msgpack_into,
 };
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
@@ -138,6 +139,32 @@ fn contract_classifier(context: RequestClassifierContext) -> Box<dyn RequestClas
         if let Ok(handle) = handle {
             let _: u64 = handle.replica_id();
             let _ = handle.try_emit(&1);
+        }
+
+        // State that changes with every request is queued, and the updates of a short window
+        // travel as one frame.
+        let policy: BatchPolicy = BatchPolicy::new(256, std::time::Duration::from_millis(1), 4_096);
+        let batched = BatchedStateSyncHandle::<u64, Vec<u64>>::open(
+            bus.as_ref(),
+            "plugin.contract.batched.v1",
+            policy,
+            true,
+            |updates: &[u64], frame: &mut Vec<u8>| encode_msgpack_into(frame, &updates),
+            |event: BatchedStateSyncEvent<Vec<u64>>| match event {
+                BatchedStateSyncEvent::Batch { source_id, batch } => {
+                    let _: (u64, Vec<u64>) = (source_id, batch);
+                }
+                BatchedStateSyncEvent::SequenceGap { source_id, missing } => {
+                    let _: (u64, u64) = (source_id, missing);
+                }
+                BatchedStateSyncEvent::DecodeError { source_id } => {
+                    let _: u64 = source_id;
+                }
+            },
+        );
+        if let Ok(batched) = batched {
+            let _: u64 = batched.replica_id();
+            let _ = batched.try_enqueue(1);
         }
     }
     Box::new(ContractClassifier)

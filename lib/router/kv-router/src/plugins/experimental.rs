@@ -26,6 +26,14 @@ pub use dynamo_worker_selection::experimental::resident_blocks;
 pub use dynamo_worker_selection::experimental::decode_progress;
 
 /// Multi-replica state synchronization for stateful router plugins.
+///
+/// [`StateSyncHandle`](state_sync::StateSyncHandle) sends each update as its own frame.
+/// [`BatchedStateSyncHandle`](state_sync::BatchedStateSyncHandle) queues updates and sends
+/// those of a short window as one frame, for state that changes with every request;
+/// [`encode_msgpack_into`](state_sync::encode_msgpack_into) encodes such a frame.
 pub mod state_sync {
-    pub use dynamo_state_sync_core::{ReplicaBus, StateSyncEvent, StateSyncHandle};
+    pub use dynamo_state_sync_core::{
+        BatchPolicy, BatchedStateSyncEvent, BatchedStateSyncHandle, ReplicaBus, StateSyncEvent,
+        StateSyncHandle, encode_msgpack_into,
+    };
 }
