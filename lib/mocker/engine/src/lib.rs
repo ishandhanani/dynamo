@@ -310,14 +310,6 @@ struct MockerExecutionContext {
     _fpm_publisher: OnceCell<dynamo_fpm::FpmDirectPublisher>,
 }
 
-/// What `start_engines` hands back, one entry per rank in each list.
-struct StartedEngines {
-    engines: Vec<LiveEngine>,
-    relay_publishers: Vec<Option<KvEventPublisher>>,
-    session_indexers: Vec<Option<Arc<LocalKvIndexer>>>,
-    handoff_session_permits: Vec<Arc<Semaphore>>,
-}
-
 struct PreparedBootstrap {
     server: Arc<BootstrapServer>,
     max_sessions: usize,
@@ -553,20 +545,16 @@ impl MockerExecutionContext {
             }
         };
 
-        let StartedEngines {
-            engines,
-            relay_publishers,
-            session_indexers,
-            handoff_session_permits,
-        } = match self.start_engines(kv_endpoint, fpm_sinks).await {
-            Ok(started) => started,
-            Err(error) => {
-                if let Some(prepared) = prepared_bootstrap.take() {
-                    prepared.shutdown().await;
+        let (engines, relay_publishers, session_indexers, handoff_session_permits) =
+            match self.start_engines(kv_endpoint, fpm_sinks).await {
+                Ok(started) => started,
+                Err(error) => {
+                    if let Some(prepared) = prepared_bootstrap.take() {
+                        prepared.shutdown().await;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
 
         if let Err(error) = Self::start_metrics_publishing(
             &engines,
@@ -697,7 +685,12 @@ impl MockerExecutionContext {
         &self,
         endpoint: Option<&dynamo_runtime::component::Endpoint>,
         fpm_sinks: Vec<dynamo_mocker::common::protocols::FpmPublisher>,
-    ) -> Result<StartedEngines> {
+    ) -> Result<(
+        Vec<LiveEngine>,
+        Vec<Option<KvEventPublisher>>,
+        Vec<Option<Arc<LocalKvIndexer>>>,
+        Vec<Arc<Semaphore>>,
+    )> {
         let args = &self.engine_args;
         let mut engine_configs = Vec::with_capacity(args.dp_size as usize);
         let mut relay_publishers = Vec::with_capacity(args.dp_size as usize);
@@ -819,12 +812,12 @@ impl MockerExecutionContext {
             engine_configs,
             RequestOutputBuffering::FullResponse,
         )?;
-        Ok(StartedEngines {
+        Ok((
             engines,
             relay_publishers,
             session_indexers,
             handoff_session_permits,
-        })
+        ))
     }
 
     /// Start background tasks to publish metrics on change
