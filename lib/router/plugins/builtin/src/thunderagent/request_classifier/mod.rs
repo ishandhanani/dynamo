@@ -134,8 +134,8 @@ impl Inner {
     fn apply_remote_event(&self, event: StateSyncEvent<Vec<ProgramWireEvent>>) {
         let changed = match event {
             StateSyncEvent::Delta { item: records, .. } => {
-                let mut state = self.state.lock();
                 let now = Instant::now();
+                let mut state = self.state.lock();
                 records.into_iter().fold(false, |wake, record| {
                     state.apply_remote_event(record, now) || wake
                 })
@@ -154,8 +154,9 @@ impl Inner {
             self.notify();
         }
     }
-    fn capacities(&self) -> Arc<WorkerCapacitySnapshot> {
-        let now = Instant::now();
+    /// The capacity snapshot for a caller that has already read the clock: `now` is that
+    /// reading, so one call path reads it once, and never under the ledger lock.
+    fn capacities(&self, now: Instant) -> Arc<WorkerCapacitySnapshot> {
         let mut cache = self.capacity_cache.lock();
         if let Some((taken_at, snapshot)) = cache.as_ref()
             && now.duration_since(*taken_at) < CAPACITY_SNAPSHOT_TTL
@@ -184,8 +185,8 @@ impl Inner {
         let debug_enabled = tracing::enabled!(target: "thunderagent", tracing::Level::DEBUG);
         // The snapshot is taken before the ledger lock, so a cache miss, O(workers), does
         // not hold up the actor's `check`.
-        let capacities = self.capacities();
         let now = Instant::now();
+        let capacities = self.capacities(now);
         let (changed, telemetry, sync_events) = {
             let mut state = self.state.lock();
             if !state.requests.contains_key(request_id) {
@@ -335,11 +336,9 @@ impl DispatchGate for ThunderAgentGate {
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
             return DispatchDecision::Go { target: None };
         };
-        let capacities = self.inner.capacities();
-        self.inner
-            .state
-            .lock()
-            .check(request_id, &capacities, Instant::now())
+        let now = Instant::now();
+        let capacities = self.inner.capacities(now);
+        self.inner.state.lock().check(request_id, &capacities, now)
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -347,8 +346,8 @@ impl DispatchGate for ThunderAgentGate {
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
             return;
         };
-        let capacities = self.inner.capacities();
         let now = Instant::now();
+        let capacities = self.inner.capacities(now);
         let (changed, sync_events) = {
             let mut state = self.inner.state.lock();
             let changed = state.dispatched(request_id, target, &capacities, now);
