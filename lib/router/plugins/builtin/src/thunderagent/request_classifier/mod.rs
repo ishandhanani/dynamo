@@ -353,7 +353,15 @@ impl DispatchGate for ThunderAgentGate {
         };
         let now = Instant::now();
         let capacities = self.inner.capacities(now);
-        self.inner.state.lock().check(request_id, &capacities, now)
+        // A check settles retention deadlines that have passed, and a short one is announced:
+        // it is sent now, not with the next turn, which a held head may wait a long time for.
+        let (decision, sync_events) = {
+            let mut state = self.inner.state.lock();
+            let decision = state.check(request_id, &capacities, now);
+            (decision, state.drain_sync_events(now))
+        };
+        self.inner.flush_sync(sync_events);
+        decision
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -388,7 +396,9 @@ mod tests {
         DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
     };
     use dynamo_kv_router::plugins::request_classifier::*;
-    use dynamo_kv_router::plugins::testing::{classify, classify_request, request_progress};
+    use dynamo_kv_router::plugins::testing::{
+        classify, classify_request, request_progress, request_progress_pair,
+    };
     use dynamo_state_sync_core::{
         InboundHandler, InboundItem, ReplicaBusError, ReplicaChannel, ReplicaEnvelope,
         ReplicaPublisher,
@@ -730,6 +740,45 @@ mod tests {
         state.dispatched("a1", None, &capacities(&[(1, 1_000)]), now);
         assert!(state.programs.contains_key("a"));
         assert!(state.drain_sync_events(now).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_retention_expiry_found_by_a_check_reaches_the_peer_at_once() {
+        let (bus_a, bus_b) = LoopbackBus::pair();
+        let config = ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        };
+        let mut router_a = synced_classifier(config.clone(), &[(1, 1_000)], bus_a);
+        let router_b = synced_classifier(config, &[(1, 1_000)], bus_b);
+        let gate_a = router_a.dispatch_gate().unwrap();
+        let session_a = SessionContext::new("a".into(), None, None, None);
+        let session_b = SessionContext::new("b".into(), None, None, None);
+        let worker = WorkerWithDpRank::new(1, 0);
+
+        // a's turn runs on router A and ends with a confirmed stop. The turn is registered
+        // with the ledger directly, to keep the handle that confirms the stop.
+        let (progress, reply) = request_progress_pair(200);
+        let turn = RequestRegistration::new("a1".into(), "a".into(), 200, progress, false);
+        router_a
+            .inner
+            .state
+            .lock()
+            .register(turn, Instant::now())
+            .unwrap();
+        gate_a.dispatched(&head("a1", &session_a, 200), Some(worker));
+        complete_turn(&mut router_a, "a1", worker, 200).await;
+        reply.record_single_choice_stop();
+        assert!(router_b.inner.state.lock().programs.contains_key("a"));
+
+        // At the short deadline, all that happens on router A is a gate check of a waiting
+        // head. That check ends the program, and router B hears of it without another turn.
+        assert!(classify(&mut router_a, session_request("b1", "b", 100)).is_ok());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        gate_a.check(&head("b1", &session_b, 100));
+        assert!(!router_a.inner.state.lock().programs.contains_key("a"));
+        assert!(!router_b.inner.state.lock().programs.contains_key("a"));
     }
 
     #[tokio::test]

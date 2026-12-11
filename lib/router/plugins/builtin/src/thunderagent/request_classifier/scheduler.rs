@@ -411,6 +411,11 @@ impl State {
         if current_version.is_some_and(|current| version <= current) {
             return false;
         }
+        // The peer's record replaces whatever this router was still about to announce for
+        // the session: sending that now would put this router's version on the peer's state.
+        if !self.dirty_programs.is_empty() {
+            self.dirty_programs.remove(&session_id);
+        }
         let charge_before = held.and_then(|(_, charge)| charge);
         let next_expiry = self.next_retention_expiry;
 
@@ -1449,8 +1454,8 @@ impl State {
         self.next_retention_expiry = next_expiry;
         for (session_id, short) in &expired {
             // The regular deadline passes on every router by itself. A short one rests on a
-            // reply only this router saw, so peers are told; the record leaves with this
-            // router's next ledger event.
+            // reply only this router saw, so peers are told, by the drain that follows the
+            // check or the event that found it.
             self.remove_program_inner(session_id, *short);
         }
         !expired.is_empty()
@@ -2561,6 +2566,41 @@ mod tests {
         assert_eq!(state.check("a2", &caps, now), go(Some(worker(2))));
         state.dispatched("a2", Some(worker(2)), &caps, now);
         assert_eq!(state.programs["a"].step_count, 2);
+    }
+
+    #[test]
+    fn a_peers_record_replaces_an_expiry_this_router_had_not_announced() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        let a = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+        a.record_single_choice_stop();
+        let sent = state.drain_sync_events(now).remove(0);
+        register(&mut state, "c1", "c", 100, now);
+
+        // A check finds a's short retention over and marks its end for the peers.
+        let short_deadline = now + Duration::from_secs(5);
+        state.check("c1", &caps, short_deadline);
+        assert!(!state.programs.contains_key("a"));
+
+        // Before that is drained, a peer starts the session's next turn. The session is the
+        // peer's now: this router announces neither its end nor its own copy of the turn.
+        let next_turn = live(
+            "a",
+            sent.version.sequence + 1,
+            ProgramStatus::Reasoning,
+            Some(worker(1)),
+            300,
+        );
+        state.apply_remote_event(next_turn, short_deadline);
+        assert!(state.programs.contains_key("a"));
+        assert!(state.drain_sync_events(short_deadline).is_empty());
     }
 
     #[test]
