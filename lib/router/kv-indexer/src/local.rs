@@ -3,10 +3,13 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use async_trait::async_trait;
+use lru::LruCache;
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -261,33 +264,42 @@ impl Drop for DumpBuild {
     }
 }
 
-const MAX_WORKER_SESSION_AFFINITY_ENTRIES: usize = 65_536;
+/// Sessions one rank remembers for router recovery. A full table drops the session
+/// recorded longest ago.
+pub(crate) const MAX_WORKER_SESSION_AFFINITY_ENTRIES: NonZeroUsize =
+    NonZeroUsize::new(65_536).unwrap();
 
 struct StoredWorkerSession {
     dp_rank: Option<DpRank>,
     sequence: u64,
     writer_id: u64,
-    last_seen: std::time::Instant,
+    last_seen: Instant,
 }
 
-#[derive(Default)]
+/// The session-affinity bindings stamped on the requests this rank served, least recently
+/// recorded first. Every stamped request takes the lock around it, so a record is one hash
+/// lookup and never scans the table.
 struct WorkerSessionTable {
-    entries: HashMap<String, StoredWorkerSession>,
+    entries: LruCache<Arc<str>, StoredWorkerSession>,
 }
 
 impl WorkerSessionTable {
+    fn new() -> Self {
+        Self {
+            entries: LruCache::new(MAX_WORKER_SESSION_AFFINITY_ENTRIES),
+        }
+    }
+
     fn record(
         &mut self,
-        session_id: String,
+        session_id: &str,
         dp_rank: Option<DpRank>,
         sequence: u64,
         writer_id: u64,
+        now: Instant,
     ) {
-        let now = std::time::Instant::now();
-        let incoming_ver = (sequence, writer_id);
-        if let Some(existing) = self.entries.get_mut(&session_id) {
-            let current_ver = (existing.sequence, existing.writer_id);
-            if incoming_ver >= current_ver {
+        if let Some(existing) = self.entries.get_mut(session_id) {
+            if (sequence, writer_id) >= (existing.sequence, existing.writer_id) {
                 existing.dp_rank = dp_rank;
                 existing.sequence = sequence;
                 existing.writer_id = writer_id;
@@ -295,17 +307,9 @@ impl WorkerSessionTable {
             }
             return;
         }
-        if self.entries.len() >= MAX_WORKER_SESSION_AFFINITY_ENTRIES
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_seen)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&oldest_key);
-        }
-        self.entries.insert(
-            session_id,
+        // Only a session new to this rank pays for an owned id.
+        self.entries.push(
+            Arc::from(session_id),
             StoredWorkerSession {
                 dp_rank,
                 sequence,
@@ -313,20 +317,6 @@ impl WorkerSessionTable {
                 last_seen: now,
             },
         );
-    }
-
-    fn snapshot(&self) -> Vec<WorkerSessionAffinityEntry> {
-        let now = std::time::Instant::now();
-        self.entries
-            .iter()
-            .map(|(session_id, entry)| WorkerSessionAffinityEntry {
-                session_id: session_id.clone(),
-                dp_rank: entry.dp_rank,
-                sequence: entry.sequence,
-                writer_id: entry.writer_id,
-                idle_ms: now.saturating_duration_since(entry.last_seen).as_millis() as u64,
-            })
-            .collect()
     }
 }
 
@@ -380,7 +370,7 @@ impl LocalKvIndexer {
             // Only dumps read a worker's own checkpoints.
             group_residency: Arc::new(KvCacheGroupResidency::for_dumps()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
-            sessions: parking_lot::Mutex::new(WorkerSessionTable::default()),
+            sessions: parking_lot::Mutex::new(WorkerSessionTable::new()),
             #[cfg(test)]
             dump_build_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -392,20 +382,49 @@ impl LocalKvIndexer {
     /// router recovery.
     pub fn record_session_affinity(
         &self,
-        session_id: String,
+        session_id: &str,
         dp_rank: Option<DpRank>,
         sequence: u64,
         writer_id: u64,
     ) {
+        let now = Instant::now();
         self.sessions
             .lock()
-            .record(session_id, dp_rank, sequence, writer_id);
+            .record(session_id, dp_rank, sequence, writer_id, now);
     }
 
     /// Snapshot session-affinity bindings currently recorded on this worker,
     /// with relative `idle_ms` computed on the worker's monotonic clock.
     pub fn session_affinity_snapshot(&self) -> Vec<WorkerSessionAffinityEntry> {
-        self.sessions.lock().snapshot()
+        let now = Instant::now();
+        // Requests record under this lock: copy pointers and integers while holding it, and
+        // build the wire strings after it is released.
+        let rows: Vec<_> = self
+            .sessions
+            .lock()
+            .entries
+            .iter()
+            .map(|(session_id, entry)| {
+                (
+                    Arc::clone(session_id),
+                    entry.dp_rank,
+                    entry.sequence,
+                    entry.writer_id,
+                    now.saturating_duration_since(entry.last_seen),
+                )
+            })
+            .collect();
+        rows.into_iter()
+            .map(
+                |(session_id, dp_rank, sequence, writer_id, idle)| WorkerSessionAffinityEntry {
+                    session_id: session_id.as_ref().to_owned(),
+                    dp_rank,
+                    sequence,
+                    writer_id,
+                    idle_ms: idle.as_millis() as u64,
+                },
+            )
+            .collect()
     }
 
     /// See [`KvCacheGroupResidency::declare_layout`].

@@ -388,7 +388,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 .or_else(|| self.local_indexers.values().next())
             {
                 indexer.record_session_affinity(
-                    stamp.session_id.clone(),
+                    &stamp.session_id,
                     dp_rank,
                     stamp.sequence,
                     stamp.writer_id,

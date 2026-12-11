@@ -375,6 +375,33 @@ mod local_indexer_tests {
         }
     }
 
+    #[tokio::test]
+    async fn worker_session_table_is_bounded_and_drops_the_least_recently_recorded() {
+        let indexer = LocalKvIndexer::new(
+            CancellationToken::new(),
+            16,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            4,
+        );
+        let capacity = crate::local::MAX_WORKER_SESSION_AFFINITY_ENTRIES.get();
+        for i in 0..capacity {
+            indexer.record_session_affinity(&format!("s{i}"), Some(0), i as u64, 1);
+        }
+        // A request for `s0` leaves `s1` as the session recorded longest ago.
+        indexer.record_session_affinity("s0", Some(0), 0, 1);
+        indexer.record_session_affinity("overflow", Some(0), capacity as u64, 1);
+
+        let recorded: std::collections::HashSet<String> = indexer
+            .session_affinity_snapshot()
+            .into_iter()
+            .map(|entry| entry.session_id)
+            .collect();
+        assert_eq!(recorded.len(), capacity);
+        assert!(recorded.contains("overflow"));
+        assert!(recorded.contains("s0"));
+        assert!(!recorded.contains("s1"));
+    }
+
     #[test]
     fn legacy_named_messagepack_query_defaults_explicit_dump_failure_capability_off() {
         #[derive(serde::Serialize)]

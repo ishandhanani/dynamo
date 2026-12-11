@@ -919,7 +919,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 .and_then(|pubs| pubs.get(dp_rank as usize).and_then(|p| p.as_ref()))
         {
             publisher.record_session_affinity(
-                stamp.session_id.clone(),
+                &stamp.session_id,
                 request.routing.as_ref().and_then(|r| r.dp_rank),
                 stamp.sequence,
                 stamp.writer_id,

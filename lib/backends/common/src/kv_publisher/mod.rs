@@ -702,7 +702,7 @@ impl KvEventPublisher {
 
     pub fn record_session_affinity(
         &self,
-        session_id: String,
+        session_id: &str,
         dp_rank: Option<DpRank>,
         sequence: u64,
         writer_id: u64,
