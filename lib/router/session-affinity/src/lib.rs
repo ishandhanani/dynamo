@@ -928,7 +928,18 @@ impl Inner {
     /// initialization in progress remembers it, so that its commit takes a version above the
     /// peer's instead of the one it reserved.
     fn mark_replica_ignored(&self, session_id: &str) {
-        if let Some(mut entry) = self.entries.get_mut(&SessionKey::new(session_id))
+        let key = SessionKey::new(session_id);
+        // Most such updates are for a session this table does not hold or has already
+        // bound. Look under the shard's shared lock, and take the exclusive one only for an
+        // initialization in progress.
+        let initializing = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| matches!(entry.value(), AffinityEntry::Initializing { .. }));
+        if !initializing {
+            return;
+        }
+        if let Some(mut entry) = self.entries.get_mut(&key)
             && let AffinityEntry::Initializing {
                 replica_ignored, ..
             } = entry.value_mut()
