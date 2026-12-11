@@ -1129,38 +1129,16 @@ fn validate_router_plugin_input(
 ) -> Result<(), &'static str> {
     if plugins.has_custom_plugins() {
         if !router_mode.is_kv_routing() {
-            let picker = if router_mode.supports_bidirectional()
-                && plugins.request_classifier().is_none()
-            {
-                plugins.worker_selection().and_then(|factory| {
-                    use dynamo_kv_router::plugins::host::WorkerSelectionPolicyHostExt;
-                    use dynamo_kv_router::plugins::worker_selection::{
-                        RoutingPartitionRef, SelectionConfig, WorkerSelectionPolicyContext,
-                        WorkerType,
-                    };
-                    factory(WorkerSelectionPolicyContext::new(
-                        &SelectionConfig::from(kv_config),
-                        WorkerType::Aggregated,
-                        RoutingPartitionRef::new("", ""),
-                    ))
-                    .into_hosted_picker()
-                    .ok()
-                })
-            } else {
-                None
-            };
-            let Some(picker) = picker else {
+            if !router_mode.supports_bidirectional() {
                 return Err("linked router plugins require --router-mode kv");
-            };
-            if picker
-                .inputs()
-                .contains(dynamo_kv_router::plugins::worker_selection::WorkerInputs::WORKER_METRICS)
-                && !dynamo_runtime::pipeline::experimental::worker_metrics_enabled()
-            {
-                return Err(
-                    "experimental worker metrics require DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS=1",
-                );
             }
+            dynamo_router_host::plugins::resolve_hosted_picker(
+                plugins,
+                dynamo_router_protocol::WorkerType::Aggregated,
+                kv_config,
+                "",
+                "",
+            )?;
         }
         if matches!(input, Input::Endpoint(_)) {
             return Err("linked router plugins require a frontend input");

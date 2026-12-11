@@ -1,50 +1,37 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `dynamo-metric-load`: configurable hosted picker for non-KV `PushRouter` endpoints.
-//!
-//! Selects by a named worker metric from `experimental::worker_metrics` (for example,
-//! `"estimated_finish_ms"`), `ACTIVE_REQUESTS`, or a linear combination
-//! `metric + active_requests * active_weight`. Workers reporting a reading for `metric` are
-//! preferred over workers with missing data; when no worker reports `metric`, selection degrades
-//! to `ACTIVE_REQUESTS` (when `active_weight > 0`) or uniform random ties.
+//! `dynamo-metric-load`: hosted picker selecting by a named metric from
+//! `experimental::worker_metrics`, optionally combined with `ACTIVE_REQUESTS`.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use dynamo_kv_router::plugins::experimental::worker_metrics::{WORKER_METRICS, WorkerMetricsByRow};
 use dynamo_kv_router::plugins::worker_selection::*;
 use serde::Deserialize;
 
-use crate::router_modes::{ThreadRandom, least_loaded_by, no_candidates};
-
-/// Policy type name for YAML (`worker_selection.aggregated: dynamo-metric-load`).
-pub(crate) const POLICY_TYPE: &str = "dynamo-metric-load";
+const POLICY_TYPE: &str = "dynamo-metric-load";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MetricLoadParameters {
-    /// Key in the worker-metrics store (for example, `"estimated_finish_ms"`).
-    /// Omit to select purely by `ACTIVE_REQUESTS`.
-    #[serde(default)]
-    metric: Option<String>,
-    /// Weight applied to `ACTIVE_REQUESTS` when combined with `metric`
-    /// (`score = metric + active_requests * active_weight`).
-    /// Set to `0` (default) to route purely by `metric`.
+    metric: String,
     #[serde(default)]
     active_weight: u64,
 }
 
 struct MetricLoadPicker {
-    metric: Option<String>,
+    metric: String,
     active_weight: u64,
 }
 
 impl WorkerPicker for MetricLoadPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
-        match (&self.metric, self.active_weight) {
-            (None, _) => WorkerInputs::ACTIVE_REQUESTS,
-            (Some(_), 0) => WORKER_METRICS,
-            (Some(_), _) => WorkerInputs::ACTIVE_REQUESTS | WORKER_METRICS,
+        if self.active_weight > 0 {
+            WorkerInputs::ACTIVE_REQUESTS | WORKER_METRICS
+        } else {
+            WORKER_METRICS
         }
     }
 
@@ -53,47 +40,54 @@ impl WorkerPicker for MetricLoadPicker {
         _request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
-        let chosen = match &self.metric {
-            None => least_loaded_by(
-                input.len(),
-                |row| input.active_requests(row).unwrap_or(0),
-                &mut ThreadRandom,
-            ),
-            Some(key) => {
-                let weight = self.active_weight;
-                least_loaded_by(
-                    input.len(),
-                    |row| {
-                        let active_term = if weight > 0 {
-                            input
-                                .active_requests(row)
-                                .unwrap_or(0)
-                                .saturating_mul(weight)
-                        } else {
-                            0
-                        };
-                        match input.worker_metric(row, key) {
-                            Some(value) => (false, value.saturating_add(active_term)),
-                            None => (true, active_term),
+        let mut best: Option<(usize, (bool, u64))> = None;
+        let mut ties = 0usize;
+        for row in 0..input.len() {
+            let active_term = if self.active_weight > 0 {
+                input
+                    .active_requests(row)
+                    .unwrap_or(0)
+                    .saturating_mul(self.active_weight)
+            } else {
+                0
+            };
+            // Reported readings (false) rank ahead of missing ones (true).
+            let key = match input.worker_metric(row, &self.metric) {
+                Some(value) => (false, value.saturating_add(active_term)),
+                None => (true, active_term),
+            };
+            match &mut best {
+                None => {
+                    best = Some((row, key));
+                    ties = 1;
+                }
+                Some((best_row, best_key)) => match key.cmp(best_key) {
+                    Ordering::Less => {
+                        *best_row = row;
+                        *best_key = key;
+                        ties = 1;
+                    }
+                    Ordering::Equal => {
+                        ties += 1;
+                        if fastrand::usize(..ties) == 0 {
+                            *best_row = row;
                         }
-                    },
-                    &mut ThreadRandom,
-                )
+                    }
+                    Ordering::Greater => {}
+                },
             }
-        };
-        chosen.ok_or_else(no_candidates)
+        }
+        best.map(|(row, _)| row)
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
     }
 }
 
-/// Register the `dynamo-metric-load` hosted worker-selection policy.
 pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginRegistryError> {
     registry.register_worker_selection(
         POLICY_TYPE,
         Arc::new(|parameters: &WorkerSelectionPolicyParameters| {
             let params: MetricLoadParameters = parameters.deserialize()?;
-            if let Some(metric) = &params.metric
-                && metric.trim().is_empty()
-            {
+            if params.metric.trim().is_empty() {
                 return Err(WorkerSelectionPolicyProviderError::new(
                     "parameter 'metric' must not be empty",
                 ));

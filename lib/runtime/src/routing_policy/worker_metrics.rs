@@ -1,12 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Endpoint-scoped lock-free store for keyed per-worker scalar metrics.
-//!
-//! In-process engines (for example, direct-mode action engines) register live `Arc<AtomicU64>`
-//! handles via [`WorkerMetricsStore::register`]; push-based writers can update readings via
-//! [`WorkerMetricsStore::set`]. Hosted router pickers read metrics by key without allocating via
-//! [`WorkerMetricsStore::get`].
+//! Experimental endpoint-scoped lock-free store for keyed per-worker scalar metrics.
 
 use std::sync::{
     Arc,
@@ -37,23 +32,6 @@ impl WorkerMetricsStore {
             .entry(name.into())
             .or_default()
             .insert(worker_id, handle);
-    }
-
-    /// Set a scalar reading for `worker_id` under `name`, creating its slot if absent.
-    pub fn set(&self, worker_id: u64, name: impl Into<String>, value: u64) {
-        let name = name.into();
-        if let Some(workers) = self.metrics.get(&name)
-            && let Some(handle) = workers.get(&worker_id)
-        {
-            handle.store(value, Ordering::Relaxed);
-            return;
-        }
-        self.metrics
-            .entry(name)
-            .or_default()
-            .entry(worker_id)
-            .or_insert_with(|| Arc::new(AtomicU64::new(value)))
-            .store(value, Ordering::Relaxed);
     }
 
     /// Remove all metric entries for `worker_id`.
@@ -95,27 +73,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_set_get_and_remove_worker() {
+    fn register_get_and_remove_worker() {
         let store = WorkerMetricsStore::default();
         let live = Arc::new(AtomicU64::new(42));
         store.register(1, "estimated_finish_ms", live.clone());
-        store.set(2, "estimated_finish_ms", 10);
-        store.set(1, "queue_depth", 3);
+        store.register(2, "estimated_finish_ms", Arc::new(AtomicU64::new(10)));
 
         assert_eq!(store.get(1, "estimated_finish_ms"), Some(42));
         assert_eq!(store.get(2, "estimated_finish_ms"), Some(10));
-        assert_eq!(store.get(1, "queue_depth"), Some(3));
-        assert_eq!(store.get(2, "queue_depth"), None);
         assert_eq!(store.get(1, "unknown"), None);
 
         live.store(99, Ordering::Relaxed);
-        store.set(2, "estimated_finish_ms", 5);
         assert_eq!(store.get(1, "estimated_finish_ms"), Some(99));
-        assert_eq!(store.get(2, "estimated_finish_ms"), Some(5));
 
         store.remove_worker(1);
         assert_eq!(store.get(1, "estimated_finish_ms"), None);
-        assert_eq!(store.get(1, "queue_depth"), None);
-        assert_eq!(store.get(2, "estimated_finish_ms"), Some(5));
+        assert_eq!(store.get(2, "estimated_finish_ms"), Some(10));
     }
 }

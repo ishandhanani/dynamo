@@ -85,12 +85,13 @@ impl InstanceSelector for HostedInstanceSelector {
         device_type: &dyn Fn(u64) -> Option<DeviceType>,
         preview: bool,
     ) -> Option<u64> {
-        let request = HostedSelectionRequest::new(0).with_preview(preview);
-        let active_requests = self.reads_active_requests().then_some(active_requests);
-        let devices = |instance_id| device_type(instance_id).map(worker_device);
-        self.0
-            .select_with_devices(instance_ids, active_requests, &devices, &request)
-            .ok()
+        self.select_instance_with_metrics(
+            instance_ids,
+            active_requests,
+            device_type,
+            &|_, _| None,
+            preview,
+        )
     }
 
     fn select_instance_with_metrics(
@@ -133,9 +134,41 @@ pub fn push_router_options<T, U>() -> PushRouterOptions<T, U> {
     }
 }
 
+/// Build and validate a hosted picker for `plugins` when a custom worker-selection policy is
+/// configured. Shared by startup validation and `PushRouter` construction.
+pub fn resolve_hosted_picker(
+    plugins: &RouterPlugins,
+    worker_type: WorkerType,
+    kv_config: &KvRouterConfig,
+    model_name: &str,
+    namespace: &str,
+) -> Result<Option<HostedWorkerPicker>, &'static str> {
+    if plugins.request_classifier().is_some() {
+        return Err("linked router plugins require --router-mode kv");
+    }
+    if !plugins.has_custom_worker_selection() {
+        return Ok(None);
+    }
+    let Some(factory) = plugins.worker_selection() else {
+        return Err("linked router plugins require --router-mode kv");
+    };
+    let picker = factory(WorkerSelectionPolicyContext::new(
+        &SelectionConfig::from(kv_config),
+        worker_type,
+        RoutingPartitionRef::new(model_name, namespace),
+    ))
+    .into_hosted_picker()
+    .map_err(|_| "linked router plugins require --router-mode kv")?;
+    if picker.inputs().contains(WorkerInputs::WORKER_METRICS)
+        && !dynamo_runtime::pipeline::experimental::worker_metrics_enabled()
+    {
+        return Err("experimental worker metrics require DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS=1");
+    }
+    Ok(Some(picker))
+}
+
 /// `PushRouter` options that install a configured hosted worker-selection plugin when present
-/// on `plugins` (for example, `dynamo-metric-load` configured via `--router-policy-config`),
-/// falling back to [`push_router_options`] otherwise.
+/// on `plugins`, falling back to [`push_router_options`] otherwise.
 pub fn push_router_options_for_policy<T, U>(
     plugins: &RouterPluginBuilder,
     worker_type: WorkerType,
@@ -144,27 +177,15 @@ pub fn push_router_options_for_policy<T, U>(
     namespace: &str,
 ) -> anyhow::Result<PushRouterOptions<T, U>> {
     let mut options = push_router_options::<T, U>();
-    if plugins.has_custom_worker_selection()
-        && let Some(factory) = plugins.plugins.worker_selection()
+    if let Some(picker) = resolve_hosted_picker(
+        &plugins.plugins,
+        worker_type,
+        kv_config,
+        model_name,
+        namespace,
+    )
+    .map_err(anyhow::Error::msg)?
     {
-        let policy = factory(WorkerSelectionPolicyContext::new(
-            &SelectionConfig::from(kv_config),
-            worker_type,
-            RoutingPartitionRef::new(model_name, namespace),
-        ));
-        let picker = policy.into_hosted_picker().map_err(|_| {
-            anyhow::anyhow!(
-                "configured worker-selection policy for {worker_type:?} requires KV routing"
-            )
-        })?;
-        if picker.inputs().contains(WorkerInputs::WORKER_METRICS)
-            && !dynamo_runtime::pipeline::experimental::worker_metrics_enabled()
-        {
-            anyhow::bail!(
-                "configured worker-selection policy for {worker_type:?} uses experimental worker metrics; set {}=1 to enable",
-                dynamo_runtime::config::environment_names::router::DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS
-            );
-        }
         options.selector_override =
             Some(Arc::new(HostedInstanceSelector(picker)) as Arc<dyn InstanceSelector>);
     }

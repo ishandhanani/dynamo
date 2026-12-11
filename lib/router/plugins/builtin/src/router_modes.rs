@@ -26,13 +26,13 @@ pub use random::RANDOM;
 pub use round_robin::ROUND_ROBIN;
 
 /// Uniform random indexes, injectable so tests can script each choice.
-pub(crate) trait Samples {
+trait Samples {
     /// A uniform index in `0..upper`. Callers never pass zero.
     fn index(&mut self, upper: usize) -> usize;
 }
 
 /// The thread-local `fastrand` generator.
-pub(crate) struct ThreadRandom;
+struct ThreadRandom;
 
 impl Samples for ThreadRandom {
     #[inline]
@@ -41,11 +41,9 @@ impl Samples for ThreadRandom {
     }
 }
 
-pub(crate) fn no_candidates() -> WorkerSelectionPolicyError {
+fn no_candidates() -> WorkerSelectionPolicyError {
     WorkerSelectionPolicyError::failed("no eligible worker")
 }
-
-pub(crate) use least_loaded::least_loaded_by;
 
 /// The row's active requests. The picker declared the input, so every in-range row reads `Some`.
 fn active_requests(input: WorkerInputView<'_>) -> impl Fn(usize) -> u64 + '_ {

@@ -33,40 +33,21 @@ pub(super) fn least_loaded(
     load: impl Fn(usize) -> u64,
     samples: &mut impl Samples,
 ) -> Option<usize> {
-    least_loaded_by(len, load, samples)
-}
-
-/// The lowest comparable key, with ties broken uniformly by reservoir sampling. Reads every key once.
-#[inline]
-pub(crate) fn least_loaded_by<K: Ord>(
-    len: usize,
-    load: impl Fn(usize) -> K,
-    samples: &mut impl Samples,
-) -> Option<usize> {
-    let mut best: Option<(usize, K)> = None;
+    let mut best = None;
+    let mut best_load = u64::MAX;
     let mut ties = 0usize;
     for index in 0..len {
         let candidate_load = load(index);
-        match &mut best {
-            None => {
-                best = Some((index, candidate_load));
-                ties = 1;
+        if candidate_load < best_load {
+            best = Some(index);
+            best_load = candidate_load;
+            ties = 1;
+        } else if candidate_load == best_load {
+            ties += 1;
+            if samples.index(ties) == 0 {
+                best = Some(index);
             }
-            Some((best_index, best_load)) => match candidate_load.cmp(best_load) {
-                std::cmp::Ordering::Less => {
-                    *best_index = index;
-                    *best_load = candidate_load;
-                    ties = 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    ties += 1;
-                    if samples.index(ties) == 0 {
-                        *best_index = index;
-                    }
-                }
-                std::cmp::Ordering::Greater => {}
-            },
         }
     }
-    best.map(|(index, _)| index)
+    best
 }
