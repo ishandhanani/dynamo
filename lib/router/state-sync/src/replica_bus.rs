@@ -900,21 +900,6 @@ impl EventPlaneTopicBus {
     }
 }
 
-#[cfg(test)]
-impl EventPlaneTopicBus {
-    /// Makes the next `count` transport starts on this bus fail.
-    fn fail_next_starts(&self, count: u64) {
-        self.state
-            .injected_start_failures
-            .store(count, Ordering::Relaxed);
-    }
-
-    /// How many injected start failures have not happened yet.
-    fn start_failures_left(&self) -> u64 {
-        self.state.injected_start_failures.load(Ordering::Relaxed)
-    }
-}
-
 impl Drop for EventPlaneTopicBus {
     fn drop(&mut self) {
         self.shutdown_now();
@@ -1179,10 +1164,11 @@ mod tests {
 
                 // A's first two transport starts fail. The open has already succeeded, and the
                 // topic stays A's while its start is retried.
-                bus_a.fail_next_starts(2);
+                let failures_left = &bus_a.state.injected_start_failures;
+                failures_left.store(2, Ordering::Relaxed);
                 let channel = bus_a.open_channel(TOPIC).unwrap();
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    while bus_a.start_failures_left() > 0 {
+                    while failures_left.load(Ordering::Relaxed) > 0 {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
