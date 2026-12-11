@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, Result};
 use dynamo_kv_indexer::host::WorkerSessionAffinityEntry;
@@ -76,12 +76,12 @@ impl ReplicaSyncRuntime {
         // before `start` returns, so no request is routed while the table is still empty: a
         // request for a live session that arrived first would bind it to whatever worker
         // selection picked, with a newer version, and move the session on every peer.
-        let mut instances = client.instance_source.as_ref().clone();
-        let undiscovered = recover_bindings_from_workers(&client, table, &mut instances).await;
+        let mut discovered = DiscoveredWorkers::new(client.instance_source.as_ref().clone());
+        let undiscovered = recover_bindings_from_workers(&client, table, &mut discovered).await;
         if !undiscovered.is_empty() {
             runtime.late_recovery = Some(tokio::spawn(apply_when_discovered(
                 table.downgrade(),
-                instances,
+                discovered,
                 undiscovered,
             )));
         }
@@ -92,14 +92,59 @@ impl ReplicaSyncRuntime {
 /// One worker's answer to the session snapshot query.
 type WorkerSessions = (WorkerId, Vec<WorkerSessionAffinityEntry>);
 
+/// The workers in the client's instance watch, which are the ones it routes to. The id set
+/// is rebuilt when the watch changes, not scanned for every worker asked about: at boot
+/// the watch fills one discovery event at a time while the workers' answers arrive.
+struct DiscoveredWorkers {
+    instances: watch::Receiver<Vec<Instance>>,
+    ids: HashSet<WorkerId>,
+}
+
+impl DiscoveredWorkers {
+    fn new(instances: watch::Receiver<Vec<Instance>>) -> Self {
+        let mut discovered = Self {
+            instances,
+            ids: HashSet::new(),
+        };
+        discovered.refresh();
+        discovered
+    }
+
+    fn refresh(&mut self) {
+        self.ids = self
+            .instances
+            .borrow_and_update()
+            .iter()
+            .map(Instance::id)
+            .collect();
+    }
+
+    fn contains(&mut self, worker_id: WorkerId) -> bool {
+        // An error means the watch is closed, and its last value stands.
+        if self.instances.has_changed().unwrap_or(false) {
+            self.refresh();
+        }
+        self.ids.contains(&worker_id)
+    }
+
+    /// Wait for the watch to change and take the new value. `false` once it is closed.
+    async fn changed(&mut self) -> bool {
+        if self.instances.changed().await.is_err() {
+            return false;
+        }
+        self.refresh();
+        true
+    }
+}
+
 /// Fill `table` with the session bindings the workers recorded, as each worker answers.
 /// Best effort: a worker that does not answer in time is left out, and the whole recovery
-/// stops at [`WORKER_SESSION_RECOVERY_DEADLINE`]. Returns the answers of workers that are
-/// not in `instances`, which only routes to workers it holds.
+/// stops at [`WORKER_SESSION_RECOVERY_DEADLINE`]. Returns the answers of workers the client
+/// has not discovered, since a binding to a worker it does not route to is of no use.
 async fn recover_bindings_from_workers(
     client: &Client,
     table: &SessionAffinity,
-    instances: &mut watch::Receiver<Vec<Instance>>,
+    discovered: &mut DiscoveredWorkers,
 ) -> Vec<WorkerSessions> {
     let mut applied = 0usize;
     let mut undiscovered = Vec::new();
@@ -112,7 +157,7 @@ async fn recover_bindings_from_workers(
         .await?;
         let mut replies = std::pin::pin!(replies);
         while let Some((worker_id, sessions)) = replies.next().await {
-            if is_discovered(instances, worker_id) {
+            if discovered.contains(worker_id) {
                 applied += apply_worker_sessions(table, worker_id, sessions).await;
             } else {
                 // Its bindings may never be applied, but its versions still order this
@@ -154,21 +199,21 @@ async fn recover_bindings_from_workers(
 /// never does.
 async fn apply_when_discovered(
     table: WeakSessionAffinity,
-    mut instances: watch::Receiver<Vec<Instance>>,
+    mut discovered: DiscoveredWorkers,
     mut undiscovered: Vec<WorkerSessions>,
 ) {
     let apply = async {
         loop {
-            let (discovered, rest): (Vec<_>, Vec<_>) = undiscovered
+            let (found, rest): (Vec<_>, Vec<_>) = undiscovered
                 .into_iter()
-                .partition(|(worker_id, _)| is_discovered(&mut instances, *worker_id));
+                .partition(|(worker_id, _)| discovered.contains(*worker_id));
             undiscovered = rest;
-            if !discovered.is_empty() {
+            if !found.is_empty() {
                 let Some(table) = table.upgrade() else {
                     return;
                 };
                 let mut applied = 0;
-                for (worker_id, sessions) in discovered {
+                for (worker_id, sessions) in found {
                     applied += apply_worker_sessions(&table, worker_id, sessions).await;
                 }
                 if applied > 0 {
@@ -178,19 +223,12 @@ async fn apply_when_discovered(
                     );
                 }
             }
-            if undiscovered.is_empty() || instances.changed().await.is_err() {
+            if undiscovered.is_empty() || !discovered.changed().await {
                 return;
             }
         }
     };
     let _ = tokio::time::timeout(LATE_WORKER_GRACE, apply).await;
-}
-
-fn is_discovered(instances: &mut watch::Receiver<Vec<Instance>>, worker_id: WorkerId) -> bool {
-    instances
-        .borrow_and_update()
-        .iter()
-        .any(|instance| instance.id() == worker_id)
 }
 
 /// Apply one worker's snapshot and return how many bindings it changed. A snapshot can hold
