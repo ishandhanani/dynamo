@@ -16,6 +16,18 @@
 //! - `turn_with_paused`: the same turn while programs are paused and every rank has a sliver of
 //!   room under the resume ceiling that fits none of them, so resume has nothing to do.
 //!
+//! The cases above build the classifier without a replica bus, so the ledger does not
+//! replicate. These attach one, as a router with replica sync on does:
+//!
+//! - `turn_synced`, `turn_with_paused_synced`: the same turns on a ledger that replicates. Each
+//!   turn also marks its program, drains it, and encodes and publishes two frames.
+//! - `peer_turn`: what a peer router pays for that turn: it decodes and applies the two
+//!   frames to its own copy of the program.
+//! - `peer_turn_then_recheck_1000_held`: the same, followed by the gate wake over 1,000 held
+//!   lanes, which is cheap only while the applied records leave the cached room valid.
+//! - `peer_turn_30000_tombstones` (10,000 programs): `peer_turn` on a peer that also holds the
+//!   tombstones of 30,000 ended sessions.
+//!
 //! Groups run at 4 workers, and a 1,024-program group at 64, since a check for a new or
 //! paused program sizes room across ranks.
 
@@ -28,9 +40,15 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead,
 };
+use dynamo_kv_router::plugins::experimental::state_sync::ReplicaBus;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::request_classifier::*;
 use dynamo_kv_router::plugins::testing::classify_request;
+use dynamo_state_sync_core::{
+    Bytes, InboundHandler, InboundItem, ReplicaBusError, ReplicaChannel, ReplicaEnvelope,
+    ReplicaPublisher,
+};
+use parking_lot::Mutex;
 
 const BLOCK_SIZE: u32 = 64;
 const ISL: usize = 1_000;
@@ -45,6 +63,75 @@ fn session(index: usize) -> SessionContext {
     SessionContext::new(format!("session-{index}"), None, Some(false), None)
 }
 
+/// `session(index)` on its last turn.
+fn ending_session(index: usize) -> SessionContext {
+    SessionContext::new(format!("session-{index}"), None, Some(true), None)
+}
+
+/// A replica bus that keeps the frames a classifier publishes, so the bench can hand them to
+/// a peer's inline handler the way the event-plane bus does on its reader task.
+struct BenchBus {
+    replica_id: u64,
+    inbound: Mutex<Option<InboundHandler>>,
+    published: Arc<Mutex<Vec<Bytes>>>,
+}
+
+impl BenchBus {
+    fn new(replica_id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            replica_id,
+            inbound: Mutex::new(None),
+            published: Arc::default(),
+        })
+    }
+
+    /// The frames published since the last call.
+    fn take(&self) -> Vec<Bytes> {
+        std::mem::take(&mut *self.published.lock())
+    }
+
+    /// Hands `frames` from a peer to this bus's classifier.
+    fn deliver(&self, frames: Vec<Bytes>) {
+        let handler = self
+            .inbound
+            .lock()
+            .clone()
+            .expect("a classifier is attached");
+        for payload in frames {
+            handler(InboundItem::Message(ReplicaEnvelope {
+                source_id: 0,
+                payload,
+            }));
+        }
+    }
+}
+
+impl ReplicaBus for BenchBus {
+    fn replica_id(&self) -> u64 {
+        self.replica_id
+    }
+
+    fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
+        Err(ReplicaBusError::UnsupportedTopic(topic.to_owned()))
+    }
+
+    fn open_inline(
+        &self,
+        _topic: &str,
+        on_item: InboundHandler,
+    ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
+        *self.inbound.lock() = Some(on_item);
+        let published = Arc::clone(&self.published);
+        Ok(Some(ReplicaPublisher::new(
+            self.replica_id,
+            move |payload| {
+                published.lock().push(payload);
+                Ok(())
+            },
+        )))
+    }
+}
+
 /// How the ranks are filled relative to the pause threshold.
 #[derive(Clone, Copy)]
 enum Fill {
@@ -55,7 +142,12 @@ enum Fill {
     OverThreshold,
 }
 
-fn classifier(programs: usize, workers: u64, fill: Fill) -> Box<dyn RequestClassifier> {
+fn classifier(
+    programs: usize,
+    workers: u64,
+    fill: Fill,
+    bus: Option<Arc<BenchBus>>,
+) -> Box<dyn RequestClassifier> {
     let policy = tempfile::NamedTempFile::new().unwrap();
     let thresholds = match fill {
         Fill::Exact => {
@@ -114,6 +206,10 @@ request_classifier:
             })
             .collect()
     });
+    let context = match bus {
+        Some(bus) => context.with_replica_bus(bus),
+        None => context,
+    };
     plugins.request_classifier().unwrap()(context)
 }
 
@@ -195,29 +291,58 @@ struct Ledger {
     runtime: tokio::runtime::Runtime,
     workers: u64,
     next_request: usize,
+    /// The replica bus of a ledger that replicates.
+    bus: Option<Arc<BenchBus>>,
 }
 
 impl Ledger {
     fn new(programs: usize, workers: u64, fill: Fill) -> Self {
-        let classifier = classifier(programs, workers, fill);
-        let gate = classifier
-            .dispatch_gate()
-            .expect("ThunderAgent returns a gate");
+        let mut ledger = Self::empty(programs, workers, fill, None);
+        ledger.fill(programs, fill);
+        ledger
+    }
+
+    /// The same ledger with a replica bus attached, as with router replica sync on.
+    fn synced(programs: usize, workers: u64, fill: Fill) -> Self {
+        let mut ledger = Self::empty(programs, workers, fill, Some(BenchBus::new(1)));
+        ledger.fill(programs, fill);
+        ledger
+    }
+
+    /// A ledger sized for `programs` that holds none yet.
+    fn empty(programs: usize, workers: u64, fill: Fill, bus: Option<Arc<BenchBus>>) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let mut ledger = Self {
+        // Attaching to a replica bus looks up the runtime.
+        let classifier = {
+            let _entered = runtime.enter();
+            classifier(programs, workers, fill, bus.clone())
+        };
+        let gate = classifier
+            .dispatch_gate()
+            .expect("ThunderAgent returns a gate");
+        Self {
             classifier,
             gate,
             runtime,
             workers,
             next_request: 0,
-        };
-        for index in 0..programs {
-            ledger.turn(index);
+            bus,
         }
-        hold_new_sessions(ledger.classifier.as_mut(), programs);
+    }
+
+    /// Runs one turn of each program, then queues the sessions that wait for room.
+    fn fill(&mut self, programs: usize, fill: Fill) {
+        for index in 0..programs {
+            self.turn(index);
+        }
+        self.hold_new_sessions(programs, fill);
+    }
+
+    fn hold_new_sessions(&mut self, programs: usize, fill: Fill) {
+        hold_new_sessions(self.classifier.as_mut(), programs);
         if matches!(fill, Fill::Exact) {
             // The state the module doc describes: every rank is exactly full, so a new
             // session's first turn is held, not admitted.
@@ -225,13 +350,40 @@ impl Ledger {
             let session = session(programs);
             assert!(
                 matches!(
-                    ledger.gate.check(&head(id, &session)),
+                    self.gate.check(&head(id, &session)),
                     DispatchDecision::Hold { .. }
                 ),
                 "an exactly full pool must hold a new session"
             );
         }
-        ledger
+    }
+
+    /// The frames this ledger published since the last call.
+    fn take_frames(&self) -> Vec<Bytes> {
+        self.bus.as_ref().expect("a synced ledger").take()
+    }
+
+    /// Applies a peer's frames to this ledger.
+    fn apply_frames(&self, frames: Vec<Bytes>) {
+        self.bus.as_ref().expect("a synced ledger").deliver(frames);
+    }
+
+    /// The last turn of `session_index`, which ends its program.
+    fn last_turn(&mut self, session_index: usize) {
+        let id = format!("turn-{}", self.next_request);
+        self.next_request += 1;
+        let session = ending_session(session_index);
+        classify(self.classifier.as_mut(), &id, &session);
+        self.gate.dispatched(
+            &head(&id, &session),
+            Some(worker(session_index as u64 % self.workers)),
+        );
+        self.runtime.block_on(complete(
+            self.classifier.as_mut(),
+            &id,
+            session_index,
+            self.workers,
+        ));
     }
 
     /// One continuing turn of `session_index`: dispatched, then completed.
@@ -254,6 +406,30 @@ impl Ledger {
     }
 }
 
+/// Two routers that replicate: `local` runs the turns and `peer` applies what it publishes.
+struct Pair {
+    local: Ledger,
+    peer: Ledger,
+}
+
+impl Pair {
+    /// Both hold `programs` programs, and `peer` the tombstones of `ended` more sessions.
+    fn new(programs: usize, workers: u64, ended: usize) -> Self {
+        let mut local = Ledger::synced(programs, workers, Fill::Exact);
+        let mut peer = Ledger::empty(programs, workers, Fill::Exact, Some(BenchBus::new(2)));
+        peer.apply_frames(local.take_frames());
+        peer.hold_new_sessions(programs, Fill::Exact);
+        // A session that runs one turn and then its last leaves a tombstone on both.
+        let first = programs + HELD;
+        for index in first..first + ended {
+            local.turn(index);
+            local.last_turn(index);
+            peer.apply_frames(local.take_frames());
+        }
+        Self { local, peer }
+    }
+}
+
 /// A ledger whose every program's retention has passed, on a paused clock: all programs acted
 /// at the same instant, then the clock jumped past the retention window.
 struct ExpiredLedger {
@@ -271,7 +447,7 @@ impl ExpiredLedger {
             .build()
             .unwrap();
         let (classifier, gate) = runtime.block_on(async {
-            let mut classifier = classifier(programs, workers, Fill::Exact);
+            let mut classifier = classifier(programs, workers, Fill::Exact, None);
             let gate = classifier
                 .dispatch_gate()
                 .expect("ThunderAgent returns a gate");
@@ -352,6 +528,72 @@ fn bench(c: &mut Criterion) {
                 BatchSize::PerIteration,
             )
         });
+
+        for (name, fill) in [
+            ("turn_synced", Fill::Exact),
+            ("turn_with_paused_synced", Fill::OverThreshold),
+        ] {
+            let mut synced = Ledger::synced(programs, workers, fill);
+            let bus = synced.bus.clone().expect("a synced ledger");
+            let mut cursor = 0usize;
+            group.bench_function(name, |b| {
+                b.iter_batched(
+                    || {
+                        // The bus keeps what the turn publishes; drop the last turn's frames.
+                        bus.take();
+                        cursor = (cursor + 1) % programs;
+                        cursor
+                    },
+                    |index| synced.turn(index),
+                    BatchSize::PerIteration,
+                )
+            });
+        }
+
+        let Pair { mut local, peer } = Pair::new(programs, workers, 0);
+        let mut cursor = 0usize;
+        let mut turn_frames = || {
+            cursor = (cursor + 1) % programs;
+            local.turn(cursor);
+            local.take_frames()
+        };
+        group.bench_function("peer_turn", |b| {
+            b.iter_batched(
+                &mut turn_frames,
+                |frames| peer.apply_frames(frames),
+                BatchSize::PerIteration,
+            )
+        });
+        group.throughput(Throughput::Elements(HELD as u64));
+        group.bench_function("peer_turn_then_recheck_1000_held", |b| {
+            b.iter_batched(
+                &mut turn_frames,
+                |frames| {
+                    peer.apply_frames(frames);
+                    for index in 0..HELD {
+                        check_held(peer.gate.as_ref(), programs, index);
+                    }
+                },
+                BatchSize::PerIteration,
+            )
+        });
+        group.throughput(Throughput::Elements(1));
+
+        if programs == 10_000 {
+            let Pair { mut local, peer } = Pair::new(programs, workers, 30_000);
+            let mut cursor = 0usize;
+            group.bench_function("peer_turn_30000_tombstones", |b| {
+                b.iter_batched(
+                    || {
+                        cursor = (cursor + 1) % programs;
+                        local.turn(cursor);
+                        local.take_frames()
+                    },
+                    |frames| peer.apply_frames(frames),
+                    BatchSize::PerIteration,
+                )
+            });
+        }
         group.finish();
     }
 }
