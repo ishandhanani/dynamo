@@ -20,6 +20,7 @@ use std::sync::Arc;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::protocols::EndpointId;
 
+use crate::adapter::RankIndexers;
 use crate::engine::KvEventSource;
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
@@ -46,16 +47,15 @@ impl PublisherHandles {
         self.first_token_source.clone()
     }
 
-    pub(crate) fn local_indexers(
-        &self,
-    ) -> std::collections::HashMap<
-        dynamo_router_protocol::worker::DpRank,
-        Arc<dynamo_kv_indexer::host::LocalKvIndexer>,
-    > {
-        self.kv_publishers
+    /// The local indexer of each KV publisher that has one, in rank order.
+    pub(crate) fn local_indexers(&self) -> RankIndexers {
+        let mut indexers: RankIndexers = self
+            .kv_publishers
             .iter()
-            .filter_map(|p| p.local_indexer().map(|idx| (p.dp_rank(), idx)))
-            .collect()
+            .filter_map(|publisher| Some((publisher.dp_rank(), publisher.local_indexer()?)))
+            .collect();
+        indexers.sort_unstable_by_key(|(dp_rank, _)| *dp_rank);
+        indexers
     }
 
     pub(crate) fn lifecycle_only(first_token_source: Option<FirstTokenSource>) -> Self {

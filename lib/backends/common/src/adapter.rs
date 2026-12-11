@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_kv_indexer::host::LocalKvIndexer;
+use dynamo_router_protocol::worker::DpRank;
 use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
@@ -34,6 +36,9 @@ use crate::disagg::DisaggregationMode;
 use crate::engine::{FinishReason, FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
+
+/// The local KV indexer of each rank that has one, in rank order.
+pub(crate) type RankIndexers = Vec<(DpRank, Arc<LocalKvIndexer>)>;
 
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -146,10 +151,7 @@ pub(crate) struct EngineAdapter {
     engine: Arc<dyn LLMEngine>,
     mode: DisaggregationMode,
     first_token_source: Option<FirstTokenSource>,
-    local_indexers: std::collections::HashMap<
-        dynamo_router_protocol::worker::DpRank,
-        Arc<dynamo_kv_indexer::host::LocalKvIndexer>,
-    >,
+    local_indexers: RankIndexers,
     engine_cleanup: CancellationToken,
 }
 
@@ -159,7 +161,7 @@ impl EngineAdapter {
             engine,
             mode,
             first_token_source: None,
-            local_indexers: std::collections::HashMap::new(),
+            local_indexers: RankIndexers::new(),
             engine_cleanup: CancellationToken::new(),
         }
     }
@@ -169,15 +171,21 @@ impl EngineAdapter {
         self
     }
 
-    pub(crate) fn with_local_indexers(
-        mut self,
-        indexers: std::collections::HashMap<
-            dynamo_router_protocol::worker::DpRank,
-            Arc<dynamo_kv_indexer::host::LocalKvIndexer>,
-        >,
-    ) -> Self {
+    pub(crate) fn with_local_indexers(mut self, indexers: RankIndexers) -> Self {
         self.local_indexers = indexers;
         self
+    }
+
+    /// The local indexer that records a session served by `dp_rank`. A request without a
+    /// rank belongs to rank 0, and a rank without an indexer falls back to the lowest rank
+    /// that has one.
+    fn session_indexer(&self, dp_rank: Option<DpRank>) -> Option<&LocalKvIndexer> {
+        let rank = dp_rank.unwrap_or(0);
+        self.local_indexers
+            .iter()
+            .find(|(indexer_rank, _)| *indexer_rank == rank)
+            .or_else(|| self.local_indexers.first())
+            .map(|(_, indexer)| indexer.as_ref())
     }
 
     /// `token` is cancelled when the worker starts `engine.cleanup()`. A
@@ -414,12 +422,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // The router binds the session when this response stream opens, so a request the
         // engine refused is not recorded. The hold lives as long as the stream.
         let session_request = session_stamp.and_then(|stamp| {
-            let target_rank = dp_rank.unwrap_or(0);
-            let indexer = self
-                .local_indexers
-                .get(&target_rank)
-                .or_else(|| self.local_indexers.values().next())?;
-            Some(indexer.begin_session_request(
+            Some(self.session_indexer(dp_rank)?.begin_session_request(
                 &stamp.session_id,
                 dp_rank,
                 stamp.sequence,
@@ -1019,6 +1022,109 @@ mod tests {
         let input = Context::new(make_request(vec![1]));
         let err = adapter.generate(input).await.unwrap_err();
         assert!(err.to_string().contains("init failed"));
+    }
+
+    fn local_indexer() -> Arc<LocalKvIndexer> {
+        Arc::new(LocalKvIndexer::new(
+            CancellationToken::new(),
+            16,
+            Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
+            4,
+        ))
+    }
+
+    fn stamped_request(session_id: &str, dp_rank: Option<DpRank>) -> PreprocessedRequest {
+        let mut request = make_request(vec![1]);
+        let routing = request.routing_mut();
+        routing.dp_rank = dp_rank;
+        routing.session_affinity = Some(
+            dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp {
+                session_id: session_id.to_string(),
+                sequence: 7,
+                writer_id: 1,
+            },
+        );
+        request
+    }
+
+    /// Sessions `indexer` reports as live to a router whose TTL is one millisecond: those
+    /// with a request in flight, and none that has ended.
+    fn sessions_in_flight(indexer: &LocalKvIndexer) -> Vec<String> {
+        let mut ids: Vec<String> = indexer
+            .session_affinity_snapshot(Some(Duration::from_millis(1)))
+            .into_iter()
+            .map(|entry| entry.session_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// A stamped request is recorded on the indexer of the rank that serves it, and stays in
+    /// flight until its response stream is dropped: a cold-booted router reads the
+    /// session's idle time from that.
+    #[tokio::test]
+    async fn adapter_records_a_stamped_session_for_the_life_of_its_stream() {
+        let (engine, _) = MockEngine::new(vec![chunk::token(11), LLMEngineOutput::length()]);
+        let (rank0, rank1) = (local_indexer(), local_indexer());
+        let adapter = EngineAdapter::new(engine, DisaggregationMode::Aggregated)
+            .with_local_indexers(vec![(0, rank0.clone()), (1, rank1.clone())]);
+
+        let ranked = adapter
+            .generate(Context::new(stamped_request("ranked", Some(1))))
+            .await
+            .unwrap();
+        // No rank is rank 0, and a rank without an indexer falls back to the lowest.
+        let unranked = adapter
+            .generate(Context::new(stamped_request("unranked", None)))
+            .await
+            .unwrap();
+        let unknown_rank = adapter
+            .generate(Context::new(stamped_request("unknown-rank", Some(9))))
+            .await
+            .unwrap();
+        assert_eq!(sessions_in_flight(&rank1), ["ranked"]);
+        assert_eq!(sessions_in_flight(&rank0), ["unknown-rank", "unranked"]);
+        let recorded = rank1.session_affinity_snapshot(None).remove(0);
+        assert_eq!(
+            (recorded.sequence, recorded.writer_id, recorded.dp_rank),
+            (7, 1, Some(1))
+        );
+
+        // Still in flight while the stream is open, however long that takes.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(sessions_in_flight(&rank1), ["ranked"]);
+        assert_eq!(ranked.collect::<Vec<_>>().await.len(), 2);
+        drop((unranked, unknown_rank));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(sessions_in_flight(&rank1).is_empty());
+        assert!(sessions_in_flight(&rank0).is_empty());
+        assert_eq!(rank0.session_affinity_snapshot(None).len(), 2);
+    }
+
+    /// The router binds a session only once the response stream opens, so a request the
+    /// engine refuses must not leave a record for a later router to recover.
+    #[tokio::test]
+    async fn adapter_does_not_record_a_session_the_engine_refused() {
+        let engine = Arc::new(MockEngine {
+            chunks: vec![],
+            per_chunk_delay_ms: 0,
+            abort_calls: Arc::new(AtomicUsize::new(0)),
+            abort_calls_at_stream_drop: Arc::new(AtomicUsize::new(usize::MAX)),
+            pending_abort: None,
+            setup_err: Some(|| {
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Unknown))
+                    .message("init failed")
+                    .build()
+            }),
+        });
+        let indexer = local_indexer();
+        let adapter = EngineAdapter::new(engine, DisaggregationMode::Aggregated)
+            .with_local_indexers(vec![(0, indexer.clone())]);
+
+        let request = Context::new(stamped_request("refused", Some(0)));
+        assert!(adapter.generate(request).await.is_err());
+        assert!(indexer.session_affinity_snapshot(None).is_empty());
     }
 
     /// Engine that yields one regular chunk, then a terminal cancel chunk when
