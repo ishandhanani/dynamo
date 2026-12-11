@@ -72,8 +72,8 @@ pub struct WorkerSessionAffinityEntry {
     pub dp_rank: Option<DpRank>,
     pub sequence: u64,
     pub writer_id: u64,
-    /// Milliseconds elapsed since the worker last saw a request for this session
-    /// (measured on the worker's own monotonic clock so recovery needs no NTP sync).
+    /// Milliseconds since the session's last request on this worker ended, and 0 while one
+    /// is in flight (measured on the worker's own monotonic clock so recovery needs no NTP sync).
     pub idle_ms: u64,
 }
 

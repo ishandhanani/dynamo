@@ -25,7 +25,7 @@ use dynamo_kv_events::zmq_wire::{
 use dynamo_kv_hashing::multimodal::parse_mm_hash_from_extra_key;
 #[cfg(test)]
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
-use dynamo_kv_indexer::host::{KvIndexerMetrics, LocalKvIndexer};
+use dynamo_kv_indexer::host::{KvIndexerMetrics, LocalKvIndexer, WorkerSessionRequest};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use dynamo_runtime::component::{Component, Endpoint};
 use dynamo_runtime::discovery::{DiscoverySpec, EventScope};
@@ -700,16 +700,18 @@ impl KvEventPublisher {
         self.local_indexer.clone()
     }
 
-    pub fn record_session_affinity(
+    /// Record a stamped request on this rank's local indexer; `None` without one. See
+    /// [`LocalKvIndexer::begin_session_request`].
+    pub fn begin_session_request(
         &self,
         session_id: &str,
         dp_rank: Option<DpRank>,
         sequence: u64,
         writer_id: u64,
-    ) {
-        if let Some(indexer) = &self.local_indexer {
-            indexer.record_session_affinity(session_id, dp_rank, sequence, writer_id);
-        }
+    ) -> Option<WorkerSessionRequest> {
+        self.local_indexer
+            .as_ref()
+            .map(|indexer| indexer.begin_session_request(session_id, dp_rank, sequence, writer_id))
     }
 
     /// Wait for local publication and discovery initialization, not a remote event.

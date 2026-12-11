@@ -731,9 +731,9 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         let metrics = Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered());
         let local_indexer = Arc::new(LocalKvIndexer::new(cancel, 16, metrics, 64));
-        local_indexer.record_session_affinity("sess-a", Some(0), 10, 1);
-        local_indexer.record_session_affinity("sess-a", Some(0), 5, 1);
-        local_indexer.record_session_affinity("sess-b", Some(1), 20, 2);
+        drop(local_indexer.begin_session_request("sess-a", Some(0), 10, 1));
+        drop(local_indexer.begin_session_request("sess-a", Some(0), 5, 1));
+        drop(local_indexer.begin_session_request("sess-b", Some(1), 20, 2));
 
         let engine = WorkerKvQueryEngine {
             worker_id: 42,

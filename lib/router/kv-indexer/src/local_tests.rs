@@ -376,7 +376,7 @@ mod local_indexer_tests {
     }
 
     #[tokio::test]
-    async fn worker_session_table_is_bounded_and_drops_the_least_recently_recorded() {
+    async fn worker_session_table_is_bounded_and_drops_the_least_recently_used() {
         let indexer = LocalKvIndexer::new(
             CancellationToken::new(),
             16,
@@ -385,11 +385,11 @@ mod local_indexer_tests {
         );
         let capacity = crate::local::MAX_WORKER_SESSION_AFFINITY_ENTRIES.get();
         for i in 0..capacity {
-            indexer.record_session_affinity(&format!("s{i}"), Some(0), i as u64, 1);
+            drop(indexer.begin_session_request(&format!("s{i}"), Some(0), i as u64, 1));
         }
-        // A request for `s0` leaves `s1` as the session recorded longest ago.
-        indexer.record_session_affinity("s0", Some(0), 0, 1);
-        indexer.record_session_affinity("overflow", Some(0), capacity as u64, 1);
+        // A request for `s0` leaves `s1` as the session used longest ago.
+        drop(indexer.begin_session_request("s0", Some(0), 0, 1));
+        drop(indexer.begin_session_request("overflow", Some(0), capacity as u64, 1));
 
         let recorded: std::collections::HashSet<String> = indexer
             .session_affinity_snapshot()
@@ -400,6 +400,49 @@ mod local_indexer_tests {
         assert!(recorded.contains("overflow"));
         assert!(recorded.contains("s0"));
         assert!(!recorded.contains("s1"));
+    }
+
+    #[tokio::test]
+    async fn worker_session_idle_time_starts_when_its_last_request_ends() {
+        let indexer = LocalKvIndexer::new(
+            CancellationToken::new(),
+            16,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            4,
+        );
+        let idle_ms = |indexer: &LocalKvIndexer| {
+            let sessions = indexer.session_affinity_snapshot();
+            assert_eq!(sessions.len(), 1);
+            sessions[0].idle_ms
+        };
+
+        let first = indexer.begin_session_request("s", Some(0), 10, 1);
+        let second = indexer.begin_session_request("s", Some(0), 10, 1);
+        std::thread::sleep(Duration::from_millis(30));
+        // A request that has been streaming for 30 ms is not 30 ms idle.
+        assert_eq!(idle_ms(&indexer), 0);
+        drop(first);
+        assert_eq!(idle_ms(&indexer), 0, "another request is still in flight");
+        drop(second);
+        std::thread::sleep(Duration::from_millis(30));
+        let idle = idle_ms(&indexer);
+        assert!((30..5_000).contains(&idle), "idle_ms = {idle}");
+
+        // A request stamped with an older version keeps the newer binding and still counts
+        // as activity.
+        let stale = indexer.begin_session_request("s", Some(3), 5, 1);
+        let session = indexer.session_affinity_snapshot().remove(0);
+        assert_eq!(
+            (session.sequence, session.dp_rank, session.idle_ms),
+            (10, Some(0), 0)
+        );
+        let before_end = std::time::Instant::now();
+        drop(stale);
+        let idle = idle_ms(&indexer);
+        assert!(
+            idle <= before_end.elapsed().as_millis() as u64,
+            "idle_ms = {idle}"
+        );
     }
 
     #[test]

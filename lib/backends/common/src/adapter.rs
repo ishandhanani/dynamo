@@ -270,7 +270,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         &self,
         input: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-        let (request, handle) = input.into_parts();
+        let (mut request, handle) = input.into_parts();
         let ctx: Arc<dyn AsyncEngineContext> = handle.context();
         let is_release = request
             .extra_args
@@ -376,25 +376,12 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         };
 
         let dp_rank = request.routing.as_ref().and_then(|routing| routing.dp_rank);
-        if let Some(stamp) = request
+        // Taken out of the request: no engine reads it, and it is recorded below, once the
+        // engine has accepted the request.
+        let session_stamp = request
             .routing
-            .as_ref()
-            .and_then(|routing| routing.session_affinity.as_ref())
-        {
-            let target_rank = dp_rank.unwrap_or(0);
-            if let Some(indexer) = self
-                .local_indexers
-                .get(&target_rank)
-                .or_else(|| self.local_indexers.values().next())
-            {
-                indexer.record_session_affinity(
-                    &stamp.session_id,
-                    dp_rank,
-                    stamp.sequence,
-                    stamp.writer_id,
-                );
-            }
-        }
+            .as_mut()
+            .and_then(|routing| routing.session_affinity.take());
         let first_token = FirstTokenNotifier::for_request(
             ft_tx.clone(),
             self.first_token_source.as_ref(),
@@ -424,6 +411,21 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 );
                 Error::from(e)
             })?;
+        // The router binds the session when this response stream opens, so a request the
+        // engine refused is not recorded. The hold lives as long as the stream.
+        let session_request = session_stamp.and_then(|stamp| {
+            let target_rank = dp_rank.unwrap_or(0);
+            let indexer = self
+                .local_indexers
+                .get(&target_rank)
+                .or_else(|| self.local_indexers.values().next())?;
+            Some(indexer.begin_session_request(
+                &stamp.session_id,
+                dp_rank,
+                stamp.sequence,
+                stamp.writer_id,
+            ))
+        });
         let request_start = Instant::now();
 
         let (drop_tx, mut drop_rx) = oneshot::channel();
@@ -514,6 +516,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let engine_cleanup = self.engine_cleanup.clone();
         let mapped = async_stream::stream! {
             let finalizer = StreamSpanFinalizer::new(finalizer_span);
+            let _session_request = session_request;
             let mut inner = guard;
             let mut chunk_count: usize = 0;
             let mut output_token_count: usize = 0;

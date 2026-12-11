@@ -18,7 +18,7 @@ pub use crate::concurrent_radix_tree_compressed::ConcurrentRadixTreeCompressed;
 pub use crate::config::ApproximateCachePolicyKind;
 pub use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 pub use crate::kv_indexer::{KvIndexer, apply_prune_removes, apply_routing_decision};
-pub use crate::local::LocalKvIndexer;
+pub use crate::local::{LocalKvIndexer, WorkerSessionRequest};
 pub use crate::lower_tier::LowerTierMatchDetails;
 pub use crate::lower_tier_indexers::{
     LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails, max_reusable_blocks,

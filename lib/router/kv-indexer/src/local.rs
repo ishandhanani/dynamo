@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -28,8 +28,6 @@ type LowerTierRegistry = Arc<Mutex<HashMap<StorageTier, Arc<ThreadPoolIndexer<Lo
 use super::DumpRequest;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use tokio::time::Duration;
 
 // -------------------------------------------------
 // Decentralized router: LocalKvIndexer for workers
@@ -264,8 +262,8 @@ impl Drop for DumpBuild {
     }
 }
 
-/// Sessions one rank remembers for router recovery. A full table drops the session
-/// recorded longest ago.
+/// Sessions one rank remembers for router recovery. A full table drops the least recently
+/// used session: the one whose last request started or ended longest ago.
 pub(crate) const MAX_WORKER_SESSION_AFFINITY_ENTRIES: NonZeroUsize =
     NonZeroUsize::new(65_536).unwrap();
 
@@ -273,12 +271,15 @@ struct StoredWorkerSession {
     dp_rank: Option<DpRank>,
     sequence: u64,
     writer_id: u64,
-    last_seen: Instant,
+    /// Requests of the session whose response stream is still open.
+    in_flight: u32,
+    /// When the session's last request ended. Not read while one is in flight.
+    idle_since: Instant,
 }
 
 /// The session-affinity bindings stamped on the requests this rank served, least recently
-/// recorded first. Every stamped request takes the lock around it, so a record is one hash
-/// lookup and never scans the table.
+/// used first. Every stamped request takes the lock around it when it starts and when it
+/// ends, so both are one hash lookup and neither scans the table.
 struct WorkerSessionTable {
     entries: LruCache<Arc<str>, StoredWorkerSession>,
 }
@@ -290,33 +291,64 @@ impl WorkerSessionTable {
         }
     }
 
-    fn record(
+    /// Count one more in-flight request of `session_id` and return the id the table stores.
+    /// The binding itself changes only for an equal or newer version.
+    fn begin(
         &mut self,
         session_id: &str,
         dp_rank: Option<DpRank>,
         sequence: u64,
         writer_id: u64,
         now: Instant,
-    ) {
-        if let Some(existing) = self.entries.get_mut(session_id) {
+    ) -> Arc<str> {
+        if let Some((stored_id, existing)) = self.entries.get_key_value_mut(session_id) {
             if (sequence, writer_id) >= (existing.sequence, existing.writer_id) {
                 existing.dp_rank = dp_rank;
                 existing.sequence = sequence;
                 existing.writer_id = writer_id;
-                existing.last_seen = now;
             }
-            return;
+            existing.in_flight += 1;
+            return Arc::clone(stored_id);
         }
         // Only a session new to this rank pays for an owned id.
+        let stored_id: Arc<str> = Arc::from(session_id);
         self.entries.push(
-            Arc::from(session_id),
+            Arc::clone(&stored_id),
             StoredWorkerSession {
                 dp_rank,
                 sequence,
                 writer_id,
-                last_seen: now,
+                in_flight: 1,
+                idle_since: now,
             },
         );
+        stored_id
+    }
+
+    /// One request of `session_id` ended. Its idle time starts at `now` once none is in
+    /// flight. A session evicted while the request ran is not put back.
+    fn end(&mut self, session_id: &str, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(session_id) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            entry.idle_since = now;
+        }
+    }
+}
+
+/// One in-flight request of a session recorded on a [`LocalKvIndexer`]. The session reports
+/// `idle_ms = 0` while any of these is alive, and dropping the last one starts its idle time:
+/// the router counts a binding's idle TTL from the end of its last response stream, and a
+/// recovered binding must not expire earlier than that.
+#[must_use = "dropping it ends the request; keep it for the life of the response stream"]
+pub struct WorkerSessionRequest {
+    sessions: Arc<parking_lot::Mutex<WorkerSessionTable>>,
+    session_id: Arc<str>,
+}
+
+impl Drop for WorkerSessionRequest {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        self.sessions.lock().end(&self.session_id, now);
     }
 }
 
@@ -333,7 +365,7 @@ pub struct LocalKvIndexer {
     /// Never held across `.await`.
     recovery: Arc<parking_lot::Mutex<RecoveryState>>,
     /// Session-affinity bindings observed on this worker for cold-boot router recovery.
-    sessions: parking_lot::Mutex<WorkerSessionTable>,
+    sessions: Arc<parking_lot::Mutex<WorkerSessionTable>>,
     /// Shared metrics handle, also wired into lazily created lower-tier
     /// indexers so HostPinned/Disk/External traffic is counted too.
     metrics: Arc<KvIndexerMetrics>,
@@ -370,7 +402,7 @@ impl LocalKvIndexer {
             // Only dumps read a worker's own checkpoints.
             group_residency: Arc::new(KvCacheGroupResidency::for_dumps()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
-            sessions: parking_lot::Mutex::new(WorkerSessionTable::new()),
+            sessions: Arc::new(parking_lot::Mutex::new(WorkerSessionTable::new())),
             #[cfg(test)]
             dump_build_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -378,39 +410,51 @@ impl LocalKvIndexer {
         }
     }
 
-    /// Record a session-affinity binding served by this worker for cold-boot
-    /// router recovery.
-    pub fn record_session_affinity(
+    /// Record the session-affinity binding stamped on a request this worker accepted, for
+    /// cold-boot router recovery. Keep the returned hold until the request's response stream
+    /// ends: the session's idle time is counted from then.
+    pub fn begin_session_request(
         &self,
         session_id: &str,
         dp_rank: Option<DpRank>,
         sequence: u64,
         writer_id: u64,
-    ) {
+    ) -> WorkerSessionRequest {
         let now = Instant::now();
-        self.sessions
+        let session_id = self
+            .sessions
             .lock()
-            .record(session_id, dp_rank, sequence, writer_id, now);
+            .begin(session_id, dp_rank, sequence, writer_id, now);
+        WorkerSessionRequest {
+            sessions: Arc::clone(&self.sessions),
+            session_id,
+        }
     }
 
-    /// Snapshot session-affinity bindings currently recorded on this worker,
-    /// with relative `idle_ms` computed on the worker's monotonic clock.
+    /// Snapshot session-affinity bindings currently recorded on this worker. `idle_ms` is the
+    /// time since the session's last request ended, on the worker's monotonic clock, and 0
+    /// while a request of the session is in flight.
     pub fn session_affinity_snapshot(&self) -> Vec<WorkerSessionAffinityEntry> {
         let now = Instant::now();
-        // Requests record under this lock: copy pointers and integers while holding it, and
-        // build the wire strings after it is released.
+        // Requests take this lock: copy pointers and integers while holding it, and build the
+        // wire strings after it is released.
         let rows: Vec<_> = self
             .sessions
             .lock()
             .entries
             .iter()
             .map(|(session_id, entry)| {
+                let idle = if entry.in_flight > 0 {
+                    Duration::ZERO
+                } else {
+                    now.saturating_duration_since(entry.idle_since)
+                };
                 (
                     Arc::clone(session_id),
                     entry.dp_rank,
                     entry.sequence,
                     entry.writer_id,
-                    now.saturating_duration_since(entry.last_seen),
+                    idle,
                 )
             })
             .collect();

@@ -909,22 +909,25 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let native_sglang_terminal = native_sglang.is_some();
 
         let dp_rank = self.resolve_dp_rank(&request);
-        if let Some(stamp) = request
+        // Recorded on entry: the router binds the session to this worker for every outcome
+        // below that returns a stream. The hold lives as long as that stream.
+        let session_request = request
             .routing
             .as_ref()
             .and_then(|routing| routing.session_affinity.as_ref())
-            && let Some(publisher) = self
-                ._relay_publishers
-                .get()
-                .and_then(|pubs| pubs.get(dp_rank as usize).and_then(|p| p.as_ref()))
-        {
-            publisher.record_session_affinity(
-                &stamp.session_id,
-                request.routing.as_ref().and_then(|r| r.dp_rank),
-                stamp.sequence,
-                stamp.writer_id,
-            );
-        }
+            .and_then(|stamp| {
+                let publisher = self
+                    ._relay_publishers
+                    .get()?
+                    .get(dp_rank as usize)?
+                    .as_ref()?;
+                publisher.begin_session_request(
+                    &stamp.session_id,
+                    request.routing.as_ref().and_then(|r| r.dp_rank),
+                    stamp.sequence,
+                    stamp.writer_id,
+                )
+            });
 
         // A client can pick dp_rank with `x-dynamo-dp-rank` plus an explicit worker.
         if dp_rank >= self.engine_args.dp_size {
@@ -1473,6 +1476,8 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let mut completion_tokens = 0_usize;
         let mut cached_tokens = None;
         let stream = UnboundedReceiverStream::new(stream_rx).map(move |mut output| {
+            // Captured so the session stays in flight until this stream is dropped.
+            let _ = &session_request;
             if let Some(metadata) = native_sglang.as_ref() {
                 completion_tokens = completion_tokens.saturating_add(output.token_ids.len());
                 sglang::adapt(metadata, &mut output, completion_tokens, &mut cached_tokens);
