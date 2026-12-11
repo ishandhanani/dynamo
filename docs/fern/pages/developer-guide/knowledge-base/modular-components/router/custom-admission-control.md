@@ -141,6 +141,8 @@ fn provider(
 
 Each factory-created classifier owns its state. Separate frontend replicas have separate admission budgets unless the plugin explicitly shares them.
 
+To share state, read the replica bus from the factory's context and open a `StateSyncHandle` on a topic of your own. `context.replica_bus()` returns a bus when `--router-replica-sync` is set. The handle sends your updates to the other frontends that route the same endpoint and calls you back with theirs; delivery is best-effort, and your classifier keeps the one copy of its state. `ReplicaBus`, `StateSyncHandle`, and `StateSyncEvent` are in `plugins::experimental::state_sync` and may change or be removed in any release while ThunderAgent is their only in-tree user.
+
 ### Register the Classifier
 
 Expose a registration function from `classifier/src/lib.rs`:
