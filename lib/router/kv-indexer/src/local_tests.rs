@@ -402,74 +402,77 @@ mod local_indexer_tests {
         assert!(!recorded.contains("s1"));
     }
 
-    #[tokio::test]
-    async fn worker_session_idle_time_starts_when_its_last_request_ends() {
-        let indexer = LocalKvIndexer::new(
-            CancellationToken::new(),
-            16,
-            Arc::new(KvIndexerMetrics::new_unregistered()),
-            4,
-        );
-        let idle_ms = |indexer: &LocalKvIndexer| {
-            let sessions = indexer.session_affinity_snapshot(None);
-            assert_eq!(sessions.len(), 1);
-            sessions[0].idle_ms
+    /// The session table on synthetic instants: `ms(n)` is `n` milliseconds after a fixed start.
+    fn session_table(
+        capacity: usize,
+    ) -> (
+        crate::local::WorkerSessionTable,
+        impl Fn(u64) -> std::time::Instant,
+    ) {
+        let start = std::time::Instant::now();
+        (
+            crate::local::WorkerSessionTable::with_capacity(capacity.try_into().unwrap()),
+            move |millis| start + Duration::from_millis(millis),
+        )
+    }
+
+    #[test]
+    fn worker_session_idle_time_starts_when_its_last_request_ends() {
+        let (mut table, ms) = session_table(8);
+        let idle = |table: &crate::local::WorkerSessionTable, at| {
+            let rows = table.snapshot(None, at);
+            assert_eq!(rows.len(), 1);
+            rows[0].idle
         };
 
-        let first = indexer.begin_session_request("s", Some(0), 10, 1);
-        let second = indexer.begin_session_request("s", Some(0), 10, 1);
-        std::thread::sleep(Duration::from_millis(30));
+        table.begin("s", Some(0), 10, 1, ms(0));
+        table.begin("s", Some(0), 10, 1, ms(0));
         // A request that has been streaming for 30 ms is not 30 ms idle.
-        assert_eq!(idle_ms(&indexer), 0);
-        drop(first);
-        assert_eq!(idle_ms(&indexer), 0, "another request is still in flight");
-        drop(second);
-        std::thread::sleep(Duration::from_millis(30));
-        let idle = idle_ms(&indexer);
-        assert!((30..5_000).contains(&idle), "idle_ms = {idle}");
+        assert_eq!(idle(&table, ms(30)), Duration::ZERO);
+        table.end("s", ms(30));
+        assert_eq!(
+            idle(&table, ms(35)),
+            Duration::ZERO,
+            "another request is still in flight"
+        );
+        table.end("s", ms(40));
+        assert_eq!(idle(&table, ms(70)), Duration::from_millis(30));
 
         // A request stamped with an older version keeps the newer binding and still counts
         // as activity.
-        let stale = indexer.begin_session_request("s", Some(3), 5, 1);
-        let session = indexer.session_affinity_snapshot(None).remove(0);
+        table.begin("s", Some(3), 5, 1, ms(80));
+        let row = table.snapshot(None, ms(85)).remove(0);
         assert_eq!(
-            (session.sequence, session.dp_rank, session.idle_ms),
-            (10, Some(0), 0)
+            (row.sequence, row.dp_rank, row.idle),
+            (10, Some(0), Duration::ZERO)
         );
-        let before_end = std::time::Instant::now();
-        drop(stale);
-        let idle = idle_ms(&indexer);
-        assert!(
-            idle <= before_end.elapsed().as_millis() as u64,
-            "idle_ms = {idle}"
-        );
+        table.end("s", ms(90));
+        assert_eq!(idle(&table, ms(95)), Duration::from_millis(5));
     }
 
-    #[tokio::test]
-    async fn worker_session_snapshot_leaves_out_sessions_idle_past_the_limit() {
-        let indexer = LocalKvIndexer::new(
-            CancellationToken::new(),
-            16,
-            Arc::new(KvIndexerMetrics::new_unregistered()),
-            4,
-        );
-        drop(indexer.begin_session_request("idle", Some(0), 1, 1));
-        let _in_flight = indexer.begin_session_request("busy", Some(0), 2, 1);
-        std::thread::sleep(Duration::from_millis(20));
+    #[test]
+    fn worker_session_snapshot_leaves_out_sessions_idle_past_the_limit() {
+        let (mut table, ms) = session_table(8);
+        table.begin("idle", Some(0), 1, 1, ms(0));
+        table.end("idle", ms(0));
+        table.begin("busy", Some(0), 2, 1, ms(0));
 
         let sessions = |max_idle: Option<Duration>| {
-            let mut ids: Vec<String> = indexer
-                .session_affinity_snapshot(max_idle)
+            let mut ids: Vec<String> = table
+                .snapshot(max_idle, ms(20))
                 .into_iter()
-                .map(|entry| entry.session_id)
+                .map(|row| row.session_id.to_string())
                 .collect();
             ids.sort();
             ids
         };
         assert_eq!(sessions(None), ["busy", "idle"]);
         assert_eq!(sessions(Some(Duration::from_secs(60))), ["busy", "idle"]);
-        // 20 ms idle is past a 10 ms limit; a session with a request in flight never is.
+        // 20 ms idle is past a 10 ms limit, and exactly at a 20 ms one; a session with a
+        // request in flight never is.
         assert_eq!(sessions(Some(Duration::from_millis(10))), ["busy"]);
+        assert_eq!(sessions(Some(Duration::from_millis(20))), ["busy"]);
+        assert_eq!(sessions(Some(Duration::from_millis(21))), ["busy", "idle"]);
     }
 
     /// `WorkerKvQueryKind` is an N-2 wire type. A worker older than `SessionSnapshot` cannot

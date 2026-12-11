@@ -280,20 +280,36 @@ struct StoredWorkerSession {
 /// The session-affinity bindings stamped on the requests this rank served, least recently
 /// used first. Every stamped request takes the lock around it when it starts and when it
 /// ends, so both are one hash lookup and neither scans the table.
-struct WorkerSessionTable {
+pub(crate) struct WorkerSessionTable {
     entries: LruCache<Arc<str>, StoredWorkerSession>,
 }
 
+/// One session as a snapshot reads it out of the table.
+pub(crate) struct WorkerSessionRow {
+    pub(crate) session_id: Arc<str>,
+    pub(crate) dp_rank: Option<DpRank>,
+    pub(crate) sequence: u64,
+    pub(crate) writer_id: u64,
+    /// Zero while a request of the session is in flight.
+    pub(crate) idle: Duration,
+}
+
+/// The table takes its clock from the caller, which reads it before taking the lock; the
+/// tests pass synthetic instants.
 impl WorkerSessionTable {
     fn new() -> Self {
+        Self::with_capacity(MAX_WORKER_SESSION_AFFINITY_ENTRIES)
+    }
+
+    pub(crate) fn with_capacity(capacity: NonZeroUsize) -> Self {
         Self {
-            entries: LruCache::new(MAX_WORKER_SESSION_AFFINITY_ENTRIES),
+            entries: LruCache::new(capacity),
         }
     }
 
     /// Count one more in-flight request of `session_id` and return the id the table stores.
     /// The binding itself changes only for an equal or newer version.
-    fn begin(
+    pub(crate) fn begin(
         &mut self,
         session_id: &str,
         dp_rank: Option<DpRank>,
@@ -327,11 +343,40 @@ impl WorkerSessionTable {
 
     /// One request of `session_id` ended. Its idle time starts at `now` once none is in
     /// flight. A session evicted while the request ran is not put back.
-    fn end(&mut self, session_id: &str, now: Instant) {
+    pub(crate) fn end(&mut self, session_id: &str, now: Instant) {
         if let Some(entry) = self.entries.get_mut(session_id) {
             entry.in_flight = entry.in_flight.saturating_sub(1);
             entry.idle_since = now;
         }
+    }
+
+    /// The sessions idle for less than `max_idle` at `now`. Runs under the lock every
+    /// stamped request takes, so it copies pointers and integers and no strings.
+    pub(crate) fn snapshot(
+        &self,
+        max_idle: Option<Duration>,
+        now: Instant,
+    ) -> Vec<WorkerSessionRow> {
+        self.entries
+            .iter()
+            .filter_map(|(session_id, entry)| {
+                let idle = if entry.in_flight > 0 {
+                    Duration::ZERO
+                } else {
+                    now.saturating_duration_since(entry.idle_since)
+                };
+                if max_idle.is_some_and(|max_idle| idle >= max_idle) {
+                    return None;
+                }
+                Some(WorkerSessionRow {
+                    session_id: Arc::clone(session_id),
+                    dp_rank: entry.dp_rank,
+                    sequence: entry.sequence,
+                    writer_id: entry.writer_id,
+                    idle,
+                })
+            })
+            .collect()
     }
 }
 
@@ -440,41 +485,16 @@ impl LocalKvIndexer {
         max_idle: Option<Duration>,
     ) -> Vec<WorkerSessionAffinityEntry> {
         let now = Instant::now();
-        // Requests take this lock: copy pointers and integers while holding it, and build the
-        // wire strings after it is released.
-        let rows: Vec<_> = self
-            .sessions
-            .lock()
-            .entries
-            .iter()
-            .filter_map(|(session_id, entry)| {
-                let idle = if entry.in_flight > 0 {
-                    Duration::ZERO
-                } else {
-                    now.saturating_duration_since(entry.idle_since)
-                };
-                if max_idle.is_some_and(|max_idle| idle >= max_idle) {
-                    return None;
-                }
-                Some((
-                    Arc::clone(session_id),
-                    entry.dp_rank,
-                    entry.sequence,
-                    entry.writer_id,
-                    idle,
-                ))
-            })
-            .collect();
+        // The wire strings are built after the lock is released.
+        let rows = self.sessions.lock().snapshot(max_idle, now);
         rows.into_iter()
-            .map(
-                |(session_id, dp_rank, sequence, writer_id, idle)| WorkerSessionAffinityEntry {
-                    session_id: session_id.as_ref().to_owned(),
-                    dp_rank,
-                    sequence,
-                    writer_id,
-                    idle_ms: idle.as_millis() as u64,
-                },
-            )
+            .map(|row| WorkerSessionAffinityEntry {
+                session_id: row.session_id.as_ref().to_owned(),
+                dp_rank: row.dp_rank,
+                sequence: row.sequence,
+                writer_id: row.writer_id,
+                idle_ms: row.idle.as_millis() as u64,
+            })
             .collect()
     }
 
