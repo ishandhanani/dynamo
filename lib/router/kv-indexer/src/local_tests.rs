@@ -416,11 +416,36 @@ mod local_indexer_tests {
         )
     }
 
+    /// The rows of a snapshot of `table`, and how many entries it read to find them.
+    fn snapshot_rows(
+        table: &crate::local::WorkerSessionTable,
+        max_idle: Option<Duration>,
+        at: std::time::Instant,
+    ) -> (Vec<crate::local::WorkerSessionRow>, usize) {
+        let mut rows = Vec::new();
+        let read = table.snapshot(max_idle, at, &mut rows);
+        (rows, read)
+    }
+
+    fn snapshot_ids(
+        table: &crate::local::WorkerSessionTable,
+        max_idle: Option<Duration>,
+        at: std::time::Instant,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = snapshot_rows(table, max_idle, at)
+            .0
+            .into_iter()
+            .map(|row| row.session_id.to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     #[test]
     fn worker_session_idle_time_starts_when_its_last_request_ends() {
         let (mut table, ms) = session_table(8);
         let idle = |table: &crate::local::WorkerSessionTable, at| {
-            let rows = table.snapshot(None, at);
+            let (rows, _) = snapshot_rows(table, None, at);
             assert_eq!(rows.len(), 1);
             rows[0].idle
         };
@@ -441,7 +466,7 @@ mod local_indexer_tests {
         // A request stamped with an older version keeps the newer binding and still counts
         // as activity.
         table.begin("s", Some(3), 5, 1, ms(80));
-        let row = table.snapshot(None, ms(85)).remove(0);
+        let row = snapshot_rows(&table, None, ms(85)).0.remove(0);
         assert_eq!(
             (row.sequence, row.dp_rank, row.idle),
             (10, Some(0), Duration::ZERO)
@@ -465,13 +490,7 @@ mod local_indexer_tests {
         let begun = table.begin("c", Some(0), 1, 1, ms(3));
         assert_eq!(begun.evicted.as_deref(), Some("b"));
 
-        let mut held: Vec<String> = table
-            .snapshot(None, ms(4))
-            .into_iter()
-            .map(|row| row.session_id.to_string())
-            .collect();
-        held.sort();
-        assert_eq!(held, ["a", "c"]);
+        assert_eq!(snapshot_ids(&table, None, ms(4)), ["a", "c"]);
     }
 
     /// A session with a request in flight can be the least recently used and be evicted.
@@ -481,7 +500,7 @@ mod local_indexer_tests {
     fn worker_session_request_that_outlives_its_evicted_entry_does_not_end_the_next_one() {
         let (mut table, ms) = session_table(2);
         let idle_of_s = |table: &crate::local::WorkerSessionTable, at| {
-            let rows = table.snapshot(None, at);
+            let (rows, _) = snapshot_rows(table, None, at);
             rows.iter()
                 .find(|row| &*row.session_id == "s")
                 .map(|row| row.idle)
@@ -513,15 +532,7 @@ mod local_indexer_tests {
         table.end("idle", generation, ms(0));
         table.begin("busy", Some(0), 2, 1, ms(0));
 
-        let sessions = |max_idle: Option<Duration>| {
-            let mut ids: Vec<String> = table
-                .snapshot(max_idle, ms(20))
-                .into_iter()
-                .map(|row| row.session_id.to_string())
-                .collect();
-            ids.sort();
-            ids
-        };
+        let sessions = |max_idle: Option<Duration>| snapshot_ids(&table, max_idle, ms(20));
         assert_eq!(sessions(None), ["busy", "idle"]);
         assert_eq!(sessions(Some(Duration::from_secs(60))), ["busy", "idle"]);
         // 20 ms idle is past a 10 ms limit, and exactly at a 20 ms one; a session with a
@@ -529,6 +540,77 @@ mod local_indexer_tests {
         assert_eq!(sessions(Some(Duration::from_millis(10))), ["busy"]);
         assert_eq!(sessions(Some(Duration::from_millis(20))), ["busy"]);
         assert_eq!(sessions(Some(Duration::from_millis(21))), ["busy", "idle"]);
+    }
+
+    /// A snapshot runs under the lock every stamped request takes. On a long-lived worker
+    /// most of the table has expired, and the snapshot must not read it: it stops at the
+    /// first idle session past the limit, once it has seen every session in flight.
+    #[test]
+    fn worker_session_snapshot_reads_only_as_far_as_a_live_session_can_be() {
+        let (mut table, ms) = session_table(2_048);
+        let limit = Some(Duration::from_secs(10));
+        let finished = |table: &mut crate::local::WorkerSessionTable, session: &str, at| {
+            let generation = table.begin(session, Some(0), 1, 1, at).generation;
+            table.end(session, generation, at);
+        };
+
+        // A request that is still streaming, older than everything else in the table.
+        let long = table.begin("long", Some(0), 1, 1, ms(0)).generation;
+        for i in 0..1_000 {
+            finished(&mut table, &format!("expired-{i}"), ms(i));
+        }
+        for i in 0..3 {
+            finished(&mut table, &format!("live-{i}"), ms(100_000));
+        }
+        table.begin("busy", Some(0), 1, 1, ms(100_001));
+
+        // `long` is in flight at the far end of the list, so the whole list is read.
+        let (rows, read) = snapshot_rows(&table, limit, ms(105_000));
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().any(|row| &*row.session_id == "long"));
+        assert_eq!(read, table.len());
+
+        // Once it has ended, the snapshot reads the live sessions and one expired one.
+        table.end("long", long, ms(105_000));
+        assert_eq!(
+            snapshot_ids(&table, limit, ms(106_000)),
+            ["busy", "live-0", "live-1", "live-2", "long"]
+        );
+        assert_eq!(snapshot_rows(&table, limit, ms(106_000)).1, 6);
+        // With no limit there is nothing to stop at.
+        assert_eq!(snapshot_rows(&table, None, ms(106_000)).1, table.len());
+    }
+
+    /// A session evicted with a request in flight is no longer one the snapshot waits to see.
+    #[test]
+    fn worker_session_snapshot_does_not_look_for_an_evicted_in_flight_session() {
+        let (mut table, ms) = session_table(2);
+        table.begin("evicted", Some(0), 1, 1, ms(0));
+        for session in ["a", "b"] {
+            let generation = table.begin(session, Some(0), 1, 1, ms(1)).generation;
+            table.end(session, generation, ms(1));
+        }
+        let (rows, read) = snapshot_rows(&table, Some(Duration::from_secs(10)), ms(60_000));
+        assert!(rows.is_empty());
+        assert_eq!(read, 1);
+    }
+
+    /// A request reads its clock and then waits for the lock, so the session that took the
+    /// lock later, and sits nearer the front of the list, can carry the earlier time. The
+    /// snapshot reads on past an expired session for that slack and does not miss a live
+    /// one behind it.
+    #[test]
+    fn worker_session_snapshot_reads_past_an_expired_session_within_the_clock_slack() {
+        let (mut table, ms) = session_table(8);
+        let a = table.begin("a", Some(0), 1, 1, ms(0)).generation;
+        let b = table.begin("b", Some(0), 1, 1, ms(0)).generation;
+        // `a` takes the lock after `b` with a clock read 600 ms before `b`'s.
+        table.end("b", b, ms(1_000));
+        table.end("a", a, ms(400));
+
+        // At 10.5 s `a` has been idle 10.1 s and `b` 9.5 s.
+        let limit = Some(Duration::from_secs(10));
+        assert_eq!(snapshot_ids(&table, limit, ms(10_500)), ["b"]);
     }
 
     /// `WorkerKvQueryKind` is an N-2 wire type. A worker older than `SessionSnapshot` cannot

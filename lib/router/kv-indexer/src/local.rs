@@ -286,7 +286,16 @@ struct StoredWorkerSession {
 pub(crate) struct WorkerSessionTable {
     entries: LruCache<Arc<str>, StoredWorkerSession>,
     next_generation: u64,
+    /// Entries with a request in flight. A snapshot stops reading once it has seen them all
+    /// and the idle sessions it is passing have expired.
+    in_flight_sessions: usize,
 }
+
+/// How far out of order idle sessions can sit in the list. A request reads its clock and
+/// then waits for the lock, so the session that took the lock later can carry the slightly
+/// earlier time. A snapshot reads this much past the idle limit before it stops; no request
+/// waits for the lock that long.
+const SNAPSHOT_ORDER_SLACK: Duration = Duration::from_secs(1);
 
 /// What [`WorkerSessionTable::begin`] hands back for the request's hold.
 pub(crate) struct BegunSession {
@@ -320,6 +329,7 @@ impl WorkerSessionTable {
         Self {
             entries: LruCache::new(capacity),
             next_generation: 0,
+            in_flight_sessions: 0,
         }
     }
 
@@ -338,6 +348,9 @@ impl WorkerSessionTable {
                 existing.dp_rank = dp_rank;
                 existing.sequence = sequence;
                 existing.writer_id = writer_id;
+            }
+            if existing.in_flight == 0 {
+                self.in_flight_sessions += 1;
             }
             existing.in_flight += 1;
             return BegunSession {
@@ -361,6 +374,13 @@ impl WorkerSessionTable {
                 idle_since: now,
             },
         );
+        self.in_flight_sessions += 1;
+        if evicted
+            .as_ref()
+            .is_some_and(|(_, entry)| entry.in_flight > 0)
+        {
+            self.in_flight_sessions -= 1;
+        }
         BegunSession {
             session_id: stored_id,
             generation,
@@ -376,39 +396,60 @@ impl WorkerSessionTable {
         if let Some(entry) = self.entries.get_mut(session_id) {
             if entry.generation == generation {
                 entry.in_flight -= 1;
+                if entry.in_flight == 0 {
+                    self.in_flight_sessions -= 1;
+                }
             }
             // Also for a request of an earlier entry: a request of the session did end now.
             entry.idle_since = now;
         }
     }
 
-    /// The sessions idle for less than `max_idle` at `now`. Runs under the lock every
-    /// stamped request takes, so it copies pointers and integers and no strings.
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Append the sessions idle for less than `max_idle` at `now` to `rows`, and return how
+    /// many entries were read. Runs under the lock every stamped request takes, so it copies
+    /// pointers and integers, no strings, and reads only as far down the list as a live
+    /// session can be.
     pub(crate) fn snapshot(
         &self,
         max_idle: Option<Duration>,
         now: Instant,
-    ) -> Vec<WorkerSessionRow> {
-        self.entries
-            .iter()
-            .filter_map(|(session_id, entry)| {
-                let idle = if entry.in_flight > 0 {
-                    Duration::ZERO
-                } else {
-                    now.saturating_duration_since(entry.idle_since)
-                };
-                if max_idle.is_some_and(|max_idle| idle >= max_idle) {
-                    return None;
+        rows: &mut Vec<WorkerSessionRow>,
+    ) -> usize {
+        let mut in_flight_left = self.in_flight_sessions;
+        let mut read = 0;
+        for (session_id, entry) in self.entries.iter() {
+            read += 1;
+            let idle = if entry.in_flight > 0 {
+                in_flight_left = in_flight_left.saturating_sub(1);
+                Duration::ZERO
+            } else {
+                now.saturating_duration_since(entry.idle_since)
+            };
+            if let Some(max_idle) = max_idle
+                && idle >= max_idle
+            {
+                // The list is most recently used first, and every use of an idle session set
+                // its idle time, so idle sessions get older along it, give or take the slack.
+                // Past that, every idle session further on has expired too, and only a
+                // session in flight is left to find.
+                if in_flight_left == 0 && idle >= max_idle.saturating_add(SNAPSHOT_ORDER_SLACK) {
+                    break;
                 }
-                Some(WorkerSessionRow {
-                    session_id: Arc::clone(session_id),
-                    dp_rank: entry.dp_rank,
-                    sequence: entry.sequence,
-                    writer_id: entry.writer_id,
-                    idle,
-                })
-            })
-            .collect()
+                continue;
+            }
+            rows.push(WorkerSessionRow {
+                session_id: Arc::clone(session_id),
+                dp_rank: entry.dp_rank,
+                sequence: entry.sequence,
+                writer_id: entry.writer_id,
+                idle,
+            });
+        }
+        read
     }
 }
 
@@ -525,9 +566,12 @@ impl LocalKvIndexer {
         &self,
         max_idle: Option<Duration>,
     ) -> Vec<WorkerSessionAffinityEntry> {
+        // Sized under one brief lock and allocated outside it, so that the copy under the
+        // second lock never grows the vector while requests wait. The wire strings are built
+        // after that lock is released.
+        let mut rows = Vec::with_capacity(self.sessions.lock().len());
         let now = Instant::now();
-        // The wire strings are built after the lock is released.
-        let rows = self.sessions.lock().snapshot(max_idle, now);
+        self.sessions.lock().snapshot(max_idle, now, &mut rows);
         rows.into_iter()
             .map(|row| WorkerSessionAffinityEntry {
                 session_id: row.session_id.as_ref().to_owned(),
