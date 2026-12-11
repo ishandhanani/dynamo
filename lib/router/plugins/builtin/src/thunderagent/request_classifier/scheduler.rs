@@ -76,6 +76,10 @@ pub(crate) struct Program {
     pub(crate) step_count: usize,
     marked_for_pause: bool,
     acting_since: Option<Instant>,
+    /// When a peer last reported this program with a turn in flight there. That turn's
+    /// terminal event can be lost (a dropped frame, a peer that exits), so the program expires
+    /// one session retention after this instead of waiting for it.
+    peer_turn_since: Option<Instant>,
     version: ProgramVersion,
 }
 
@@ -91,6 +95,7 @@ impl Program {
             step_count: 1,
             marked_for_pause: false,
             acting_since: None,
+            peer_turn_since: None,
             version: ProgramVersion::default(),
         }
     }
@@ -337,6 +342,7 @@ impl State {
                 acting_age_ms,
             } => {
                 self.tombstones.remove(&event.session_id);
+                let local_turn = self.in_flight.contains_key(&event.session_id);
                 let existing_progress = self
                     .programs
                     .get(&event.session_id)
@@ -352,6 +358,8 @@ impl State {
                     marked_for_pause,
                     acting_since: acting_age_ms
                         .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now)),
+                    peer_turn_since: (status == ProgramStatus::Reasoning && !local_turn)
+                        .then_some(now),
                     version: event.version,
                 };
                 self.remove_program_inner(&event.session_id, false);
@@ -561,6 +569,7 @@ impl State {
                     program.request_progress = Some(progress);
                     program.step_count = program.step_count.saturating_add(1);
                     program.acting_since = None;
+                    program.peer_turn_since = None;
                     if let Some(target) = target {
                         program.assigned_worker = Some(target);
                     }
@@ -1253,13 +1262,18 @@ impl State {
     }
 
     /// Resolve the deadline for an idle program and clear progress when the
-    /// reply can no longer qualify for shorter retention.
+    /// reply can no longer qualify for shorter retention. A program whose turn is in flight
+    /// on a peer has a deadline too, counted from when the peer last reported it.
     fn resolve_retention_deadline(
         config: &ThunderAgentConfig,
         program: &mut Program,
         now: Instant,
     ) -> Option<Instant> {
-        let acting_since = program.acting_since?;
+        let Some(acting_since) = program.acting_since else {
+            return program
+                .peer_turn_since
+                .map(|since| since + config.session_retention());
+        };
         if let (Some(retention), Some(progress)) =
             (config.non_tool_retention(), &program.request_progress)
         {
@@ -1992,6 +2006,36 @@ mod tests {
         assert!(!state.programs.contains_key("d"));
         assert!(state.programs.contains_key("p"));
         assert!(state.drain_sync_events(now).is_empty());
+    }
+
+    #[test]
+    fn a_peers_in_flight_program_expires_when_its_terminal_event_never_arrives() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            ..config()
+        });
+        let caps = capacities(&[(1, 400)]);
+        let now = Instant::now();
+        // A peer starts a turn that fills the rank, then exits: no completion is ever sent.
+        state.apply_remote_event(
+            live("p", 1, ProgramStatus::Reasoning, Some(worker(1)), 200),
+            now,
+        );
+        assert_eq!(state.normal_usage[&worker(1)], 300);
+        register(&mut state, "b1", "b", 200, now);
+        let expiry = now + Duration::from_secs(30);
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::Hold {
+                until: Some(expiry)
+            }
+        );
+
+        // One retention after the peer last reported it, the program goes and b fits. Every
+        // router reaches that deadline itself, so nothing is announced.
+        assert_eq!(state.check("b1", &caps, expiry), go(Some(worker(1))));
+        assert!(!state.programs.contains_key("p"));
+        assert!(state.drain_sync_events(expiry).is_empty());
     }
 
     #[test]
