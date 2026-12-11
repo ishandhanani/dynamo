@@ -567,9 +567,12 @@ impl LocalKvIndexer {
         max_idle: Option<Duration>,
     ) -> Vec<WorkerSessionAffinityEntry> {
         // Sized under one brief lock and allocated outside it, so that the copy under the
-        // second lock never grows the vector while requests wait. The wire strings are built
-        // after that lock is released.
-        let mut rows = Vec::with_capacity(self.sessions.lock().len());
+        // second lock never grows the vector while requests wait. The length is bound first:
+        // a guard taken inside the `with_capacity` call would live until the end of that
+        // statement, across the allocation. The wire strings are built after the second lock
+        // is released.
+        let len = self.sessions.lock().len();
+        let mut rows = Vec::with_capacity(len);
         let now = Instant::now();
         self.sessions.lock().snapshot(max_idle, now, &mut rows);
         rows.into_iter()
