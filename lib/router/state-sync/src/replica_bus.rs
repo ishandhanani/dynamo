@@ -9,6 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwapOption;
@@ -660,9 +661,18 @@ fn validate_topic_name(topic: &str) -> Result<(), ReplicaBusError> {
     Ok(())
 }
 
+/// The wait before a topic's transport is started again after a failed start, doubled after
+/// each failure up to the maximum.
+const TOPIC_START_RETRY_MIN: Duration = Duration::from_millis(100);
+const TOPIC_START_RETRY_MAX: Duration = Duration::from_secs(5);
+
 struct TopicBusState {
     closed: AtomicBool,
+    /// The open topics. An entry belongs to the publisher its open returned, and only that
+    /// publisher's close removes it.
     topics: Mutex<HashMap<String, CancellationToken>>,
+    /// Failed transport starts, over every topic.
+    start_failures: AtomicU64,
 }
 
 /// Multi-topic [`ReplicaBus`] over Dynamo's event plane for router plugins.
@@ -671,6 +681,10 @@ struct TopicBusState {
 /// [`ReplicaBus::open_inline`] or [`ReplicaBus::open_channel`] lazily starts a
 /// dedicated [`EventPlaneSubjectBus`] on that topic so independent plugins stay
 /// isolated without hardcoding plugin topic names in the router host.
+///
+/// An open returns before the topic's transport has started. The transport starts in the
+/// background and a failed start is retried, with backoff, until the topic is closed; frames
+/// published while there is no transport are dropped.
 pub struct EventPlaneTopicBus {
     replica_id: u64,
     endpoint: Endpoint,
@@ -698,6 +712,7 @@ impl EventPlaneTopicBus {
             state: Arc::new(TopicBusState {
                 closed: AtomicBool::new(false),
                 topics: Mutex::new(HashMap::new()),
+                start_failures: AtomicU64::new(0),
             }),
         })
     }
@@ -745,30 +760,42 @@ impl EventPlaneTopicBus {
         let task_cancel = topic_cancel.clone();
         let task_state = Arc::clone(&self.state);
         self.runtime.spawn(async move {
-            let bus = match EventPlaneSubjectBus::start_with_config(
-                endpoint,
-                Arc::clone(&topic_arc),
-                EventPlaneBusConfig {
-                    rcvhwm,
-                    outbound_capacity,
-                    inbound_capacity,
-                    cancel: Some(task_cancel.clone()),
-                    ..EventPlaneBusConfig::default()
-                },
-            )
-            .await
-            {
-                Ok(bus) => bus,
-                Err(error) => {
+            let mut retry_delay = TOPIC_START_RETRY_MIN;
+            let bus = loop {
+                let error = match EventPlaneSubjectBus::start_with_config(
+                    endpoint.clone(),
+                    Arc::clone(&topic_arc),
+                    EventPlaneBusConfig {
+                        rcvhwm,
+                        outbound_capacity,
+                        inbound_capacity,
+                        cancel: Some(task_cancel.clone()),
+                        ..EventPlaneBusConfig::default()
+                    },
+                )
+                .await
+                {
+                    Ok(bus) => break bus,
+                    Err(error) => error,
+                };
+                // The opener was already told the topic is open, so the start is tried again
+                // until the topic closes. The topic stays the opener's meanwhile.
+                let failures = task_state.start_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if failures.is_power_of_two() {
                     tracing::warn!(
                         %error,
                         topic = topic_arc.as_ref(),
-                        "failed to start plugin event-plane topic bus"
+                        failures,
+                        "failed to start plugin event-plane topic bus; retrying"
                     );
-                    task_cancel.cancel();
-                    task_state.topics.lock().remove(topic_arc.as_ref());
-                    return;
                 }
+                // Frames queued for a transport that did not start would only go out stale.
+                while outbound_rx.try_recv().is_ok() {}
+                tokio::select! {
+                    _ = task_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(retry_delay) => {}
+                }
+                retry_delay = (retry_delay * 2).min(TOPIC_START_RETRY_MAX);
             };
             let async_pub = match bus.open_inline_async(topic_arc.as_ref(), on_item) {
                 Ok(Some(publisher)) => publisher,
@@ -829,6 +856,13 @@ impl EventPlaneTopicBus {
                 close_state.topics.lock().remove(&close_topic);
             }),
         )
+    }
+}
+
+#[cfg(test)]
+impl EventPlaneTopicBus {
+    fn start_failures(&self) -> u64 {
+        self.state.start_failures.load(Ordering::Relaxed)
     }
 }
 
@@ -1044,6 +1078,79 @@ mod tests {
                         .await
                         .is_err()
                 );
+
+                bus_a.shutdown_now();
+                bus_b.shutdown_now();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn topic_bus_retries_a_failed_start_and_keeps_the_topic_reserved() {
+        temp_env::async_with_vars(
+            [
+                ("DYN_EVENT_PLANE", Some("zmq")),
+                ("DYN_ZMQ_BROKER_ENABLED", None::<&str>),
+                ("DYN_ZMQ_BROKER_URL", None::<&str>),
+            ],
+            async {
+                let runtime = Runtime::from_current().unwrap();
+                let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                    .await
+                    .unwrap();
+                let endpoint = drt
+                    .namespace(format!("topic-bus-retry-{}", uuid::Uuid::new_v4()))
+                    .unwrap()
+                    .component("workers")
+                    .unwrap()
+                    .endpoint("generate");
+                const TOPIC: &str = "plugin.retry.v1";
+
+                let bus_a = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
+                    .expect("topic bus A");
+                let bus_b = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
+                    .expect("topic bus B");
+                let (pub_b, _sub_b) = bus_b.open_channel(TOPIC).unwrap().split();
+
+                // A's topic opens while the fan-in setting is unreadable, so its transport
+                // fails to start. The open has already succeeded, and the topic stays A's.
+                let channel = temp_env::async_with_vars(
+                    [(crate::direct_zmq_sub_pool::ENDPOINTS_PER_SUB_ENV, Some("0"))],
+                    async {
+                        let channel = bus_a.open_channel(TOPIC).unwrap();
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            while bus_a.start_failures() == 0 {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("the first start should fail");
+                        assert!(matches!(
+                            bus_a.open_channel(TOPIC),
+                            Err(ReplicaBusError::DuplicateTopic(_))
+                        ));
+                        channel
+                    },
+                )
+                .await;
+
+                // With the setting readable again a later attempt starts the transport.
+                let (_pub_a, mut sub_a) = channel.split();
+                let received = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let _ = pub_b.try_publish(Bytes::from_static(b"after-retry"));
+                        if let Ok(Some(InboundItem::Message(env))) =
+                            tokio::time::timeout(Duration::from_millis(25), sub_a.recv()).await
+                        {
+                            break env;
+                        }
+                    }
+                })
+                .await
+                .expect("bus A should receive once its topic has started");
+                assert_eq!(received.payload, Bytes::from_static(b"after-retry"));
 
                 bus_a.shutdown_now();
                 bus_b.shutdown_now();
