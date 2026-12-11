@@ -534,13 +534,15 @@ pub fn classify<C: RequestClassifier + ?Sized>(
 /// `peer_bus.deliver(bus.take_frames())`.
 ///
 /// It serves the inline open only, which is the one `StateSyncHandle::open` takes when a bus
-/// offers it; `InMemoryReplicaCluster` covers the channel path. It holds one topic: a second
-/// inline open, on any topic, fails with `DuplicateTopic`.
+/// offers it; `InMemoryReplicaCluster` covers the channel path. It holds one topic at a
+/// time: a second inline open, on any topic, fails with `DuplicateTopic` until the plugin
+/// closes the first, which frees the topic and drops the plugin's handler, as on the host's
+/// bus.
 ///
 /// This follows the experimental replica state sync, and can change with it in any release.
 pub struct InlineReplicaBus {
     replica_id: u64,
-    inbound: Mutex<Option<InboundHandler>>,
+    inbound: Arc<Mutex<Option<InboundHandler>>>,
     published: Arc<Mutex<Vec<Bytes>>>,
 }
 
@@ -569,7 +571,7 @@ impl InlineReplicaBus {
     pub fn new(replica_id: u64) -> Arc<Self> {
         Arc::new(Self {
             replica_id,
-            inbound: Mutex::new(None),
+            inbound: Arc::default(),
             published: Arc::default(),
         })
     }
@@ -582,17 +584,17 @@ impl InlineReplicaBus {
         }
     }
 
-    /// Hands a peer's `frames` to the plugin that opened a topic on this bus.
+    /// Hands a peer's `frames` to the plugin that has a topic open on this bus.
     ///
     /// # Panics
     ///
-    /// Panics if no plugin has opened a topic.
+    /// Panics if no plugin has a topic open.
     pub fn deliver(&self, frames: ReplicaFrames) {
         let handler = self
             .inbound
             .lock()
             .clone()
-            .expect("a plugin has opened a topic on this bus");
+            .expect("a plugin has a topic open on this bus");
         for payload in frames.frames {
             handler(InboundItem::Message(ReplicaEnvelope {
                 source_id: frames.source_id,
@@ -622,13 +624,16 @@ impl ReplicaBus for InlineReplicaBus {
         }
         *inbound = Some(on_item);
         let published = Arc::clone(&self.published);
-        Ok(Some(ReplicaPublisher::new(
-            self.replica_id,
-            move |payload| {
-                published.lock().push(payload);
-                Ok(())
-            },
-        )))
+        let publisher = ReplicaPublisher::new(self.replica_id, move |payload| {
+            published.lock().push(payload);
+            Ok(())
+        });
+        // Closing frees the topic and lets go of the plugin's handler, outside the lock.
+        let slot = Arc::clone(&self.inbound);
+        Ok(Some(publisher.with_close(move || {
+            let handler = slot.lock().take();
+            drop(handler);
+        })))
     }
 }
 
@@ -640,11 +645,36 @@ mod tests {
     // Only the harness names: every other name comes from the plugin API, as in a plugin's
     // own tests, and not from this module's kernel and host imports.
     use super::{
-        CaseWorker, SelectionCase, classify, classify_request, registered_classifier,
-        registered_policy,
+        CaseWorker, InlineReplicaBus, SelectionCase, classify, classify_request,
+        registered_classifier, registered_policy,
     };
+    use crate::plugins::experimental::state_sync::{StateSyncEvent, StateSyncHandle};
     use crate::plugins::request_classifier::*;
     use crate::plugins::worker_selection::*;
+
+    #[tokio::test]
+    async fn an_inline_replica_bus_frees_its_topic_when_the_plugin_closes_its_handle() {
+        let bus = InlineReplicaBus::new(1);
+        // Stands for what a plugin's callback captures.
+        let captured = Arc::new(());
+        let open = |captured: Arc<()>| {
+            StateSyncHandle::<u64>::open(
+                bus.as_ref(),
+                "plugin.test.v1",
+                move |_: StateSyncEvent<u64>| {
+                    let _ = &captured;
+                },
+            )
+        };
+        let handle = open(Arc::clone(&captured)).unwrap();
+        assert!(open(Arc::clone(&captured)).is_err());
+        assert_eq!(Arc::strong_count(&captured), 2);
+
+        // Closing the handle drops the callback and frees the topic, as on the host's bus.
+        drop(handle);
+        assert_eq!(Arc::strong_count(&captured), 1);
+        assert!(open(Arc::clone(&captured)).is_ok());
+    }
 
     /// Picks the first row.
     struct PickFirst;
