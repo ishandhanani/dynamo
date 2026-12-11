@@ -71,6 +71,25 @@ concurrent visibility and again when the lease ends to restart peer idle timers.
 Long requests and dropped completion updates can temporarily desynchronize those
 timers. Use ingress stickiness or authoritative storage when affinity must be strict.
 
+#### Session Affinity Recovery on Router Start
+
+A router that starts after its peers does not receive the bindings they already hold, so it recovers them from the workers. Each router stamps an affinity-routed request with the session ID and the version of the binding. The worker records the stamp in the local indexer of the rank that serves the request, and counts the session's idle time from the end of its last response stream. When a router starts, and before it serves requests, it asks every worker for the sessions that have been idle for less than its TTL, and binds each session to the worker that reports the newest version, with the TTL that remains.
+
+Recovery is best effort and bounded:
+
+- A worker has two seconds to answer, and the router waits at most three seconds for all of them.
+- Each worker rank remembers at most 65,536 sessions and drops the least recently used one beyond that.
+- A session bound to a worker that does not answer is not recovered. Its next request binds it again as a new session.
+
+Recovery needs a worker that records the stamp and serves a local indexer:
+
+| Worker | Recovers sessions |
+|--------|-------------------|
+| `dynamo.mocker` | Yes, except decode workers, which run without a local indexer |
+| Rust engine sidecars and engines hosted by `dynamo.common.backend.Worker` | Yes, when the engine declares KV event sources and the local indexer is enabled (the default) |
+| `dynamo.vllm`, `dynamo.sglang`, and `dynamo.trtllm` Python workers | No. They do not record the stamp |
+| Workers from a release without the session snapshot query | No. They cannot decode the query, log a failed request, and never answer, so a starting router waits the two seconds for them |
+
 ## Dynamo-Native Remote Indexer
 
 For Dynamo-native deployments, the remote indexer is served by `dynamo.frontend` or `dynamo.router`, not by `dynamo.indexer`.
