@@ -25,14 +25,22 @@
 //!
 //! - `paced_<rate>_records_per_s/1_record_frames`: every record is its own frame, as a
 //!   plugin that sends each change at once does.
-//! - `paced_<rate>_records_per_s/<window>ms_batches`: the same records in one frame each
-//!   1, 5, or 10 milliseconds, as a batch window of that length makes them. At 2,000 records
-//!   a second that is 2, 10, or 20 records to a frame.
+//! - `paced_<rate>_records_per_s/<gap>ms_batches`: the same records in one frame each 1, 2,
+//!   5, or 10 milliseconds, built by the bench: the frames a batcher sends at that cadence.
+//!   At 2,000 records a second that is 2, 4, 10, or 20 records to a frame.
+//! - `paced_<rate>_records_per_s/1ms_batched_handle`: the same records queued one at a time
+//!   on a `BatchedStateSyncHandle` with a 1 ms window, as a plugin queues them, and decoded
+//!   by one on the peer. Its batcher sends a frame about every 2 ms at these rates, not
+//!   every 1 ms: its window is a timer set when a frame's first record arrives, and the
+//!   runtime fires a timer on a millisecond tick, 1 to 2 ms later. So compare it with
+//!   `2ms_batches`. The difference is the handles: the batcher's wake for each record, the
+//!   encode and decode, and the hop to the topic's task. Those wakes also keep the
+//!   runtime's worker from going idle between frames, so the difference can go either way.
 //!
-//! A paced run lasts at least a quarter second and sends at least 250 frames, so the cases
-//! differ in length: compare their throughput, which is records per CPU second, across the
-//! cases of one rate. What a frame costs depends on how long the ends were idle before it,
-//! so the CPU does not simply follow the frame count.
+//! A paced run lasts at least a quarter second, and one whose frames the bench builds sends
+//! at least 250 of them, so the cases differ in length: compare their throughput, which is
+//! records per CPU second, across the cases of one rate. What a frame costs depends on how
+//! long the ends were idle before it, so the CPU does not simply follow the frame count.
 //!
 //! Both ends share one runtime thread. A router pays the publishing half once per frame it
 //! sends, and the delivery half once per frame each of its peers sends; the bench does not
@@ -48,11 +56,15 @@ use criterion::{
 };
 use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 use dynamo_state_sync::replica_bus::{DEFAULT_RCVHWM, EventPlaneTopicBus};
-use dynamo_state_sync_core::{Bytes, InboundHandler, InboundItem, ReplicaBus, ReplicaPublisher};
+use dynamo_state_sync_core::{
+    BatchPolicy, BatchedStateSyncEvent, BatchedStateSyncHandle, Bytes, InboundHandler, InboundItem,
+    ReplicaBus, ReplicaPublisher, encode_msgpack_into,
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const TOPIC: &str = "plugin.bench.v1";
+const BATCHED_TOPIC: &str = "plugin.bench.batched.v1";
 /// One ThunderAgent program record, encoded.
 const FRAME_BYTES: usize = 110;
 /// The frames queued at once in the loaded case: well under the ZMQ high-water marks, so no
@@ -60,15 +72,15 @@ const FRAME_BYTES: usize = 110;
 const BURST: usize = 256;
 /// The steady loads, in records a second.
 const PACED_RATES: [u32; 2] = [2_000, 5_000];
-/// The least one paced run sends and lasts, whichever is more: enough that a run reads well
-/// above zero even on a CPU clock that ticks every 10 ms.
+/// The least a paced run of bus-built frames sends, and the least any paced run lasts:
+/// enough that a run reads well above zero even on a CPU clock that ticks every 10 ms.
 const PACED_FRAMES: usize = 250;
 const PACED_FOR: Duration = Duration::from_millis(250);
 /// The least CPU time a paced sample reads before it is trusted.
 const MIN_CPU_READING: Duration = Duration::from_millis(50);
-/// The batch windows, in milliseconds, the steady loads compare against sending each record
-/// at once.
-const BATCH_WINDOWS_MS: [u32; 3] = [1, 5, 10];
+/// The gaps between the frames the bench builds, in milliseconds, that the steady loads
+/// compare against sending each record at once.
+const FRAME_GAPS_MS: [u32; 4] = [1, 2, 5, 10];
 
 /// The CPU time this process has used, over all of its threads.
 struct ProcessCpuTime;
@@ -244,6 +256,104 @@ impl Ends {
     }
 }
 
+/// A plugin's batched handle on each of two joined buses: records queued on `handle` are
+/// counted by `delivered` when the peer's handle has decoded them.
+struct BatchedEnds {
+    handle: BatchedStateSyncHandle<String, Vec<String>>,
+    delivered: Arc<AtomicUsize>,
+    _peer: BatchedStateSyncHandle<String, Vec<String>>,
+}
+
+impl BatchedEnds {
+    /// A record that encodes to the bytes of one ThunderAgent record in a frame.
+    fn record() -> String {
+        "r".repeat(FRAME_BYTES - 3)
+    }
+
+    /// Opens a batched handle on each end's bus and waits until records get through.
+    async fn connect(ends: &Ends) -> Self {
+        let policy = BatchPolicy::new(BURST, Duration::from_millis(1), 4_096);
+        let encode = |records: &[String], frame: &mut Vec<u8>| encode_msgpack_into(frame, &records);
+        let (local, peer) = &ends._buses;
+        let handle =
+            BatchedStateSyncHandle::open(local, BATCHED_TOPIC, policy, true, encode, |_| {})
+                .unwrap();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&delivered);
+        let peer = BatchedStateSyncHandle::open(
+            peer,
+            BATCHED_TOPIC,
+            policy,
+            false,
+            encode,
+            move |event: BatchedStateSyncEvent<Vec<String>>| {
+                if let BatchedStateSyncEvent::Batch { batch, .. } = event {
+                    counted.fetch_add(batch.len(), Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while delivered.load(Ordering::Relaxed) == 0 {
+                let _ = handle.try_enqueue(Self::record());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the peer should join the publisher");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Self {
+            handle,
+            delivered,
+            _peer: peer,
+        }
+    }
+
+    /// Queues `records` records `gap` apart from the calling thread, which sleeps between
+    /// them, then waits until the peer has decoded all of them.
+    fn send_paced(&self, record: &str, records: usize, gap: Duration) {
+        let target = self.delivered.load(Ordering::Relaxed) + records;
+        let started = Instant::now();
+        for sent in 0..records {
+            self.handle
+                .try_enqueue(record.to_owned())
+                .expect("the handle's queue has room at this rate");
+            let next = started + gap * (sent as u32 + 1);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.delivered.load(Ordering::Relaxed) < target {
+            assert!(
+                Instant::now() < deadline,
+                "every queued record should be delivered"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+/// The CPU time of every thread but the calling one over `runs` runs of `load`. A coarse
+/// CPU clock can read zero over a short or cheap load, so the runs are repeated until the
+/// reading is several ticks, and the reading is averaged over the repeats.
+fn transport_cpu(runs: u64, mut load: impl FnMut()) -> Duration {
+    let (process, pacing) = (ProcessCpuTime::now(), thread_cpu_time());
+    let mut repeats = 0;
+    loop {
+        for _ in 0..runs {
+            load();
+        }
+        repeats += 1;
+        let pacing = thread_cpu_time().saturating_sub(pacing);
+        let transport = ProcessCpuTime::now()
+            .saturating_sub(process)
+            .saturating_sub(pacing);
+        if transport >= MIN_CPU_READING {
+            return transport / repeats;
+        }
+    }
+}
+
 fn bench<M: Measurement>(c: &mut Criterion<M>, group: &str) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -278,11 +388,11 @@ fn bench<M: Measurement>(c: &mut Criterion<M>, group: &str) {
     group.finish();
 }
 
-/// Steady loads, in CPU time: at least `PACED_FRAMES` frames over at least `PACED_FOR` at
-/// each of `PACED_RATES`, with every record its own frame and with the records of each of
-/// `BATCH_WINDOWS_MS` in one frame. The bench thread
-/// publishes and sleeps between frames, and its own CPU time is left out: what is reported
-/// is the runtime worker thread both ends run on, and ZMQ's I/O threads.
+/// Steady loads, in CPU time, at each of `PACED_RATES`: every record as its own frame, the
+/// records of each of `FRAME_GAPS_MS` in one frame the bench builds, and every record
+/// queued on a batched handle. The bench thread publishes and sleeps between sends, and its
+/// own CPU time is left out: what is reported is the runtime worker thread both ends run
+/// on, and ZMQ's I/O threads.
 fn paced(c: &mut Criterion<ProcessCpuTime>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -290,6 +400,8 @@ fn paced(c: &mut Criterion<ProcessCpuTime>) {
         .build()
         .unwrap();
     let ends = runtime.block_on(Ends::connect("topic-bus-bench-paced"));
+    let batched = runtime.block_on(BatchedEnds::connect(&ends));
+    let record = BatchedEnds::record();
 
     let mut group = c.benchmark_group("topic_bus_cpu");
     group
@@ -299,11 +411,11 @@ fn paced(c: &mut Criterion<ProcessCpuTime>) {
         .sample_size(10);
     for rate in PACED_RATES {
         let unbatched = ("1_record_frames".to_owned(), 1);
-        let batched = BATCH_WINDOWS_MS.map(|window_ms| {
-            let per_window = (rate * window_ms / 1_000) as usize;
-            (format!("{window_ms}ms_batches"), per_window)
+        let batches = FRAME_GAPS_MS.map(|gap_ms| {
+            let per_frame = (rate * gap_ms / 1_000) as usize;
+            (format!("{gap_ms}ms_batches"), per_frame)
         });
-        for (label, records_per_frame) in std::iter::once(unbatched).chain(batched) {
+        for (label, records_per_frame) in std::iter::once(unbatched).chain(batches) {
             // A frame of several records is their array: a byte of header, then the records.
             let frame = Bytes::from(vec![0u8; 1 + records_per_frame * (FRAME_BYTES - 1)]);
             let gap = Duration::from_secs(1) * records_per_frame as u32 / rate;
@@ -313,28 +425,24 @@ fn paced(c: &mut Criterion<ProcessCpuTime>) {
                 BenchmarkId::new(format!("paced_{rate}_records_per_s"), label),
                 |b| {
                     b.iter_custom(|runs| {
-                        let (process, pacing) = (ProcessCpuTime::now(), thread_cpu_time());
-                        // A coarse CPU clock can read zero over a short or cheap load, so the
-                        // load is repeated until the reading is several ticks, and the reading
-                        // is averaged over the repeats.
-                        let mut repeats = 0;
-                        loop {
-                            for _ in 0..runs {
-                                ends.send_paced(&frame, frames, gap);
-                            }
-                            repeats += 1;
-                            let pacing = thread_cpu_time().saturating_sub(pacing);
-                            let transport = ProcessCpuTime::now()
-                                .saturating_sub(process)
-                                .saturating_sub(pacing);
-                            if transport >= MIN_CPU_READING {
-                                break transport / repeats;
-                            }
-                        }
+                        transport_cpu(runs, || ends.send_paced(&frame, frames, gap))
                     })
                 },
             );
         }
+
+        // The same records through a plugin's batched handle, for `PACED_FOR`.
+        let gap = Duration::from_secs(1) / rate;
+        let records = (PACED_FOR.as_secs_f64() / gap.as_secs_f64()) as usize;
+        group.throughput(Throughput::Elements(records as u64));
+        group.bench_function(
+            BenchmarkId::new(format!("paced_{rate}_records_per_s"), "1ms_batched_handle"),
+            |b| {
+                b.iter_custom(|runs| {
+                    transport_cpu(runs, || batched.send_paced(&record, records, gap))
+                })
+            },
+        );
     }
     group.finish();
 }
