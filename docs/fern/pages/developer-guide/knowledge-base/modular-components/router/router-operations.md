@@ -93,7 +93,7 @@ Recovery needs a worker that records the stamp and serves a local indexer:
 
 | Worker | Recovers sessions |
 |--------|-------------------|
-| `dynamo.mocker` | Yes, when the worker runs a local indexer: it is not a decode worker, prefix caching is on (the default; `--no-enable-prefix-caching` turns it off), and a configuration passed with `--extra-engine-args` sets `"dynamo": {"enable_local_indexer": true}`, which is off by default there |
+| `dynamo.mocker` | Yes, when the worker runs a local indexer: it is not a decode worker, and prefix caching is on (the default; `--no-enable-prefix-caching` turns it off). A mocker configured with `--extra-engine-args` must also set `"dynamo": {"enable_local_indexer": true}` in that configuration, where it is off by default; without `--extra-engine-args` the local indexer is on |
 | Rust engine sidecars and engines hosted by `dynamo.common.backend.Worker` | Yes, when the worker runs a local indexer: `enable_kv_routing` and `enable_local_indexer` are on (both are by default), the engine declares KV event sources and reports a KV cache block size, and the worker is not an encode worker |
 | `dynamo.vllm`, `dynamo.sglang`, and `dynamo.trtllm` Python workers | No. They do not record the stamp |
 | Workers from a release without the session snapshot query | No. They cannot decode the query, log a failed request, and never answer, so a starting router waits the two seconds for them |
