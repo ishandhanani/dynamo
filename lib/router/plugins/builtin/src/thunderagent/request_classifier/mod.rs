@@ -540,6 +540,17 @@ mod tests {
             .await;
     }
 
+    /// Waits until `router`'s ledger satisfies `seen`, for state that arrives from a peer.
+    async fn wait_for_state(router: &ThunderAgentClassifier, seen: impl Fn(&State) -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !seen(&router.inner.state.lock()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for replicated ThunderAgent state");
+    }
+
     fn session_request(request_id: &str, session_id: &str, tokens: usize) -> ClassifyRequest {
         classify_request(
             tokens,
@@ -867,119 +878,41 @@ mod tests {
 
         let mut router_a = make_router(1);
         let mut router_b = make_router(2);
-        let gate_a = router_a.dispatch_gate().unwrap();
-        let gate_b = router_b.dispatch_gate().unwrap();
         let session = SessionContext::new("sess-42".into(), None, None, None);
 
-        // Turn 1 on router A -> pinned to worker 1 and replicated inline to router B.
-        assert!(classify(&mut router_a, session_request("req-1", "sess-42", 120)).is_ok());
-        let h1 = head("req-1", &session, 120);
-        let target_a = match gate_a.check(&h1) {
-            DispatchDecision::Go { target } => target.expect("target worker"),
-            other => panic!("expected Go, got {other:?}"),
-        };
-        gate_a.dispatched(&h1, Some(target_a));
-        router_a
-            .on_event(ClassifyEvent::Sent {
-                request_id: "req-1".to_owned(),
-                worker: target_a,
-            })
-            .await;
-        router_a
-            .on_event(ClassifyEvent::Completed {
-                request_id: "req-1".to_owned(),
-                worker: target_a,
-                context_tokens: Some(150),
-            })
-            .await;
-
-        let wait_until = |mut pred: Box<dyn FnMut() -> bool>| async move {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !pred() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("timed out waiting for replicated ThunderAgent state");
-        };
-
-        let inner_b = Arc::clone(&router_b.inner);
-        wait_until(Box::new(move || {
-            inner_b
-                .state
-                .lock()
+        // Turn 1 on router A -> pinned to a worker and replicated to router B.
+        let worker = dispatch_turn(&mut router_a, "req-1", &session, 120).await;
+        complete_turn(&mut router_a, "req-1", worker, 150).await;
+        wait_for_state(&router_b, |state| {
+            state
                 .programs
                 .get("sess-42")
                 .and_then(|p| p.assigned_worker)
-                == Some(target_a)
-        }))
+                == Some(worker)
+        })
         .await;
 
         // Turn 2 on router B preserves worker affinity and bumps step_count to 2.
-        assert!(classify(&mut router_b, session_request("req-2", "sess-42", 180)).is_ok());
-        let h2 = head("req-2", &session, 180);
         assert_eq!(
-            gate_b.check(&h2),
-            DispatchDecision::Go {
-                target: Some(target_a)
-            }
+            dispatch_turn(&mut router_b, "req-2", &session, 180).await,
+            worker
         );
-        gate_b.dispatched(&h2, Some(target_a));
-        router_b
-            .on_event(ClassifyEvent::Sent {
-                request_id: "req-2".to_owned(),
-                worker: target_a,
-            })
-            .await;
-        router_b
-            .on_event(ClassifyEvent::Completed {
-                request_id: "req-2".to_owned(),
-                worker: target_a,
-                context_tokens: Some(220),
-            })
-            .await;
-
-        let inner_a = Arc::clone(&router_a.inner);
-        wait_until(Box::new(move || {
-            inner_a
-                .state
-                .lock()
+        complete_turn(&mut router_b, "req-2", worker, 220).await;
+        wait_for_state(&router_a, |state| {
+            state
                 .programs
                 .get("sess-42")
                 .is_some_and(|p| p.step_count == 2)
-        }))
+        })
         .await;
 
         // Final turn completes on router B -> tombstone removes sess-42 on router A.
         let final_session = SessionContext::new("sess-42".into(), None, Some(true), None);
-        let final_req = classify_request(240, Some("req-3"), Some(final_session.clone()), None);
-        assert!(classify(&mut router_b, final_req).is_ok());
-        let h3 = head("req-3", &final_session, 240);
         assert_eq!(
-            gate_b.check(&h3),
-            DispatchDecision::Go {
-                target: Some(target_a)
-            }
+            dispatch_turn(&mut router_b, "req-3", &final_session, 240).await,
+            worker
         );
-        gate_b.dispatched(&h3, Some(target_a));
-        router_b
-            .on_event(ClassifyEvent::Sent {
-                request_id: "req-3".to_owned(),
-                worker: target_a,
-            })
-            .await;
-        router_b
-            .on_event(ClassifyEvent::Completed {
-                request_id: "req-3".to_owned(),
-                worker: target_a,
-                context_tokens: Some(260),
-            })
-            .await;
-
-        let inner_a = Arc::clone(&router_a.inner);
-        wait_until(Box::new(move || {
-            !inner_a.state.lock().programs.contains_key("sess-42")
-        }))
-        .await;
+        complete_turn(&mut router_b, "req-3", worker, 260).await;
+        wait_for_state(&router_a, |state| !state.programs.contains_key("sess-42")).await;
     }
 }
