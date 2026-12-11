@@ -545,24 +545,10 @@ impl EventPlaneSubjectBus {
         drop(task_slot);
 
         let publish_tasks = Arc::clone(&self.tasks);
-        Ok(ReplicaPublisher::new_with_reserve(
+        Ok(reserving_publisher(
             self.replica_id,
-            move |encode| {
-                if publish_tasks.is_closed() {
-                    return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
-                }
-                let permit = outbound_tx.try_reserve().map_err(|err| match err {
-                    TrySendError::Full(()) => {
-                        ReplicaMessageError::Publish(ReplicaPublishError::Full)
-                    }
-                    TrySendError::Closed(()) => {
-                        ReplicaMessageError::Publish(ReplicaPublishError::Closed)
-                    }
-                })?;
-                let payload = encode()?;
-                permit.send(payload);
-                Ok(())
-            },
+            outbound_tx,
+            move || publish_tasks.is_closed(),
         ))
     }
 }
@@ -621,14 +607,11 @@ impl ReplicaBus for EventPlaneSubjectBus {
             return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
         }
         let (tx, rx) = mpsc::channel(self.inbound_capacity);
-        let drop_counter = self.inbound.dropped_counter();
-        let subject = Arc::clone(&self.subject);
-        let handler: InboundHandler = Arc::new(move |item| match tx.try_send(item) {
-            Ok(()) | Err(TrySendError::Closed(_)) => {}
-            Err(TrySendError::Full(_)) => {
-                record_inbound_drop(&drop_counter, &subject, "pull_channel");
-            }
-        });
+        let handler = pull_channel_handler(
+            tx,
+            self.inbound.dropped_counter(),
+            Arc::clone(&self.subject),
+        );
         self.inbound.attach(topic, handler)?;
         let publisher = match self.spawn_sync_publisher(&self.runtime) {
             Ok(publisher) => publisher,
@@ -645,6 +628,39 @@ impl ReplicaBus for EventPlaneSubjectBus {
             }),
         )
     }
+}
+
+/// A publisher that reserves its slot in `outbound_tx` before it encodes, so a full or closed
+/// queue costs no serialization.
+fn reserving_publisher(
+    replica_id: u64,
+    outbound_tx: mpsc::Sender<Bytes>,
+    is_closed: impl Fn() -> bool + Send + Sync + 'static,
+) -> ReplicaPublisher {
+    ReplicaPublisher::new_with_reserve(replica_id, move |encode| {
+        if is_closed() {
+            return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
+        }
+        let permit = outbound_tx.try_reserve().map_err(|err| match err {
+            TrySendError::Full(()) => ReplicaMessageError::Publish(ReplicaPublishError::Full),
+            TrySendError::Closed(()) => ReplicaMessageError::Publish(ReplicaPublishError::Closed),
+        })?;
+        let payload = encode()?;
+        permit.send(payload);
+        Ok(())
+    })
+}
+
+/// An inbound handler that feeds a pull channel and counts what a full one drops.
+fn pull_channel_handler(
+    tx: mpsc::Sender<InboundItem>,
+    dropped: Arc<AtomicU64>,
+    subject: Arc<str>,
+) -> InboundHandler {
+    Arc::new(move |item| match tx.try_send(item) {
+        Ok(()) | Err(TrySendError::Closed(_)) => {}
+        Err(TrySendError::Full(_)) => record_inbound_drop(&dropped, &subject, "pull_channel"),
+    })
 }
 
 fn validate_topic_name(topic: &str) -> Result<(), ReplicaBusError> {
@@ -830,21 +846,8 @@ impl EventPlaneTopicBus {
         let send_cancel = topic_cancel.clone();
         let close_state = Arc::clone(&self.state);
         let close_topic = topic.to_string();
-        let publisher = ReplicaPublisher::new_with_reserve(self.replica_id, move |encode| {
-            if send_cancel.is_cancelled() {
-                return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
-            }
-            let permit = outbound_tx.try_reserve().map_err(|err| match err {
-                mpsc::error::TrySendError::Full(()) => {
-                    ReplicaMessageError::Publish(ReplicaPublishError::Full)
-                }
-                mpsc::error::TrySendError::Closed(()) => {
-                    ReplicaMessageError::Publish(ReplicaPublishError::Closed)
-                }
-            })?;
-            let payload = encode()?;
-            permit.send(payload);
-            Ok(())
+        let publisher = reserving_publisher(self.replica_id, outbound_tx, move || {
+            send_cancel.is_cancelled()
         });
         let close = move || {
             topic_cancel.cancel();
@@ -883,14 +886,7 @@ impl ReplicaBus for EventPlaneTopicBus {
 
     fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
         let (tx, rx) = mpsc::channel(self.inbound_capacity);
-        let drop_counter = Arc::new(AtomicU64::new(0));
-        let subject: Arc<str> = Arc::from(topic);
-        let handler: InboundHandler = Arc::new(move |item| match tx.try_send(item) {
-            Ok(()) | Err(TrySendError::Closed(_)) => {}
-            Err(TrySendError::Full(_)) => {
-                record_inbound_drop(&drop_counter, &subject, "pull_channel");
-            }
-        });
+        let handler = pull_channel_handler(tx, Arc::default(), Arc::from(topic));
         let (publisher, close) = self.open_topic(topic, handler)?;
         // The topic closes when the last half of the channel goes, so a caller may keep the
         // subscriber alone.
