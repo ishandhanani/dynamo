@@ -1847,6 +1847,73 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
+    /// The mocker serves its own requests, not through `EngineAdapter`, so it records the
+    /// router's session stamp itself: on the serving rank's local indexer, in flight until
+    /// the response stream is dropped.
+    #[tokio::test]
+    async fn stamped_request_is_recorded_until_its_stream_is_dropped() {
+        let args = MockerConfig::from_value(serde_json::json!({
+            "engine": {
+                "block_size": 4,
+                "num_gpu_blocks": 64,
+                "max_num_batched_tokens": 64,
+                "speedup_ratio": 1000.0
+            }
+        }))
+        .unwrap();
+        let live = LiveEngine::start(args.clone(), 0).unwrap();
+        let engine = MockerExecutionContext::new(args);
+        assert!(engine.engines.set(vec![live]).is_ok());
+
+        let drt = DistributedRuntime::new(
+            dynamo_runtime::Runtime::from_current().unwrap(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let endpoint = drt
+            .namespace(format!("mocker-session-{}", Uuid::new_v4()))
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let publisher =
+            KvEventPublisher::new_with_local_indexer(endpoint, 4, None, true, 0, None).unwrap();
+        let indexer = publisher.local_indexer().expect("local indexer");
+        assert!(
+            engine
+                .session_indexers
+                .set(vec![Some(indexer.clone())])
+                .is_ok()
+        );
+        // Sessions a router with a 1 ms TTL would still recover: those in flight.
+        let in_flight = || indexer.session_affinity_snapshot(Some(Duration::from_millis(1)));
+
+        let mut request = decode_request(12, 2);
+        request.routing_mut().session_affinity = Some(
+            dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp {
+                session_id: "stamped".into(),
+                sequence: 7,
+                writer_id: 1,
+            },
+        );
+        let mut stream = engine.generate(SingleIn::new(request)).await.unwrap();
+        // Still in flight after longer than that TTL, because the stream is open.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let recorded = in_flight();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            (recorded[0].session_id.as_str(), recorded[0].sequence),
+            ("stamped", 7)
+        );
+
+        while stream.next().await.is_some() {}
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(in_flight().is_empty());
+        assert_eq!(indexer.session_affinity_snapshot(None).len(), 1);
+    }
+
     #[tokio::test]
     async fn repeated_prompt_reports_kv_cache_hit() {
         let args = MockerConfig::from_value(serde_json::json!({
