@@ -624,9 +624,13 @@ async fn forward_outbound(
     subject: Arc<str>,
     mut outbound_rx: mpsc::Receiver<Bytes>,
 ) {
+    // One future for the whole loop: built per frame, it would add a waiter to the token and
+    // remove it again each time the task parks for the next frame.
+    let cancelled = cancel.cancelled();
+    tokio::pin!(cancelled);
     loop {
         let payload = tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = &mut cancelled => break,
             payload = outbound_rx.recv() => match payload {
                 Some(payload) => payload,
                 None => break,
