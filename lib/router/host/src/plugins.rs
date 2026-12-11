@@ -5,14 +5,20 @@
 
 use std::sync::{Arc, OnceLock};
 
+use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
-use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
-use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_kv_router::plugins::worker_selection::{WorkerInputs, WorkerSelectionPolicyFactory};
+use dynamo_kv_router::plugins::host::{
+    RouterPluginRegistryHostExt, RouterPlugins, WorkerSelectionPolicyHostExt,
+};
+use dynamo_kv_router::plugins::worker_selection::{
+    WorkerInputs, WorkerSelectionPolicyContext, WorkerSelectionPolicyFactory,
+};
+use dynamo_router_protocol::WorkerType;
+use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_runtime::component::DeviceType;
 use dynamo_runtime::pipeline::{InstanceSelector, ModeSelectors, PushRouterOptions};
 use dynamo_worker_selection::WorkerDevice;
-use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker};
+use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker, SelectionConfig};
 
 use super::{KvRouter, SelectionPolicySource};
 
@@ -68,6 +74,10 @@ impl InstanceSelector for HostedInstanceSelector {
         self.0.inputs().contains(WorkerInputs::ACTIVE_REQUESTS)
     }
 
+    fn reads_worker_metrics(&self) -> bool {
+        self.0.inputs().contains(WorkerInputs::WORKER_METRICS)
+    }
+
     fn select_instance(
         &self,
         instance_ids: &[u64],
@@ -80,6 +90,29 @@ impl InstanceSelector for HostedInstanceSelector {
         let devices = |instance_id| device_type(instance_id).map(worker_device);
         self.0
             .select_with_devices(instance_ids, active_requests, &devices, &request)
+            .ok()
+    }
+
+    fn select_instance_with_metrics(
+        &self,
+        instance_ids: &[u64],
+        active_requests: &dyn Fn(u64) -> u64,
+        device_type: &dyn Fn(u64) -> Option<DeviceType>,
+        worker_metrics: &dyn Fn(u64, &str) -> Option<u64>,
+        preview: bool,
+    ) -> Option<u64> {
+        let request = HostedSelectionRequest::new(0).with_preview(preview);
+        let active_requests = self.reads_active_requests().then_some(active_requests);
+        let devices = |instance_id| device_type(instance_id).map(worker_device);
+        let worker_metrics = self.reads_worker_metrics().then_some(worker_metrics);
+        self.0
+            .select_with_worker_metrics(
+                instance_ids,
+                active_requests,
+                Some(&devices),
+                worker_metrics,
+                &request,
+            )
             .ok()
     }
 }
@@ -98,6 +131,36 @@ pub fn push_router_options<T, U>() -> PushRouterOptions<T, U> {
         selectors: Some(mode_selectors()),
         ..PushRouterOptions::default()
     }
+}
+
+/// `PushRouter` options that install a configured hosted worker-selection plugin when present
+/// on `plugins` (for example, `dynamo-metric-load` configured via `--router-policy-config`),
+/// falling back to [`push_router_options`] otherwise.
+pub fn push_router_options_for_policy<T, U>(
+    plugins: &RouterPluginBuilder,
+    worker_type: WorkerType,
+    kv_config: &KvRouterConfig,
+    model_name: &str,
+    namespace: &str,
+) -> anyhow::Result<PushRouterOptions<T, U>> {
+    let mut options = push_router_options::<T, U>();
+    if plugins.has_custom_worker_selection()
+        && let Some(factory) = plugins.plugins.worker_selection()
+    {
+        let policy = factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(kv_config),
+            worker_type,
+            RoutingPartitionRef::new(model_name, namespace),
+        ));
+        let picker = policy.into_hosted_picker().map_err(|_| {
+            anyhow::anyhow!(
+                "configured worker-selection policy for {worker_type:?} requires KV routing"
+            )
+        })?;
+        options.selector_override =
+            Some(Arc::new(HostedInstanceSelector(picker)) as Arc<dyn InstanceSelector>);
+    }
+    Ok(options)
 }
 
 /// Carries configured plugins through the host's shared router construction.

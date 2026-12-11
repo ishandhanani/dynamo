@@ -180,38 +180,41 @@ impl RouterMode {
 fn resolve_selectors(
     router_mode: RouterMode,
     selectors: Option<&ModeSelectors>,
+    selector_override: Option<Arc<dyn InstanceSelector>>,
 ) -> anyhow::Result<Vec<(RouterMode, Arc<dyn InstanceSelector>)>> {
     // TODO(v1.9): Remove with the `PowerOfTwoChoices` wire value.
     anyhow::ensure!(
         router_mode != RouterMode::PowerOfTwoChoices,
         "the power-of-two router mode was removed in Dynamo v1.7; use another router mode"
     );
-    let Some(selectors) = selectors else {
-        anyhow::ensure!(
-            !router_mode.picks_with_selector(),
-            "{router_mode:?} routing needs instance selectors; pass PushRouterOptions::selectors"
-        );
-        return Ok(Vec::new());
-    };
     let mut resolved = Vec::with_capacity(4);
-    if router_mode.picks_with_selector() {
+    if let Some(override_selector) = selector_override {
+        resolved.push((router_mode, override_selector));
+    } else if router_mode.picks_with_selector() {
+        let Some(selectors) = selectors else {
+            anyhow::bail!(
+                "{router_mode:?} routing needs instance selectors; pass PushRouterOptions::selectors"
+            );
+        };
         let selector = selectors(router_mode)
             .ok_or_else(|| anyhow::anyhow!("no instance selector for {router_mode:?} routing"))?;
         resolved.push((router_mode, selector));
     }
-    let occupancy_modes: &[RouterMode] = if router_mode.requires_occupancy() {
-        &[RouterMode::LeastLoaded, RouterMode::DeviceAwareWeighted]
-    } else {
-        &[]
-    };
-    for &mode in occupancy_modes
-        .iter()
-        .chain(&[RouterMode::RoundRobin, RouterMode::Random])
-    {
-        if mode != router_mode
-            && let Some(selector) = selectors(mode)
+    if let Some(selectors) = selectors {
+        let occupancy_modes: &[RouterMode] = if router_mode.requires_occupancy() {
+            &[RouterMode::LeastLoaded, RouterMode::DeviceAwareWeighted]
+        } else {
+            &[]
+        };
+        for &mode in occupancy_modes
+            .iter()
+            .chain(&[RouterMode::RoundRobin, RouterMode::Random])
         {
-            resolved.push((mode, selector));
+            if mode != router_mode
+                && let Some(selector) = selectors(mode)
+            {
+                resolved.push((mode, selector));
+            }
         }
     }
     Ok(resolved)
@@ -239,6 +242,9 @@ pub struct PushRouterOptions<T, U> {
     /// when the router's mode is one of them; also backs [`PushRouter::round_robin`] and
     /// [`PushRouter::random`] on routers of any mode.
     pub selectors: Option<ModeSelectors>,
+    /// Optional explicit instance selector for the router's configured mode, used when a
+    /// configured router-policy plugin runs directly on `PushRouter` as a hosted picker.
+    pub selector_override: Option<Arc<dyn InstanceSelector>>,
 }
 
 impl<T, U> Default for PushRouterOptions<T, U> {
@@ -250,6 +256,7 @@ impl<T, U> Default for PushRouterOptions<T, U> {
             dispatch: None,
             fault_detection: true,
             selectors: None,
+            selector_override: None,
         }
     }
 }
@@ -284,8 +291,9 @@ where
             dispatch,
             fault_detection,
             selectors,
+            selector_override,
         } = options;
-        let selectors = resolve_selectors(router_mode, selectors.as_ref())?;
+        let selectors = resolve_selectors(router_mode, selectors.as_ref(), selector_override)?;
 
         // Type-erase to the seam so discovery-removal cleanup runs through it.
         let addressed: Arc<dyn StreamingDispatch<T, U>> = match dispatch {
@@ -303,10 +311,9 @@ where
         }
 
         let occupancy_state = if router_mode.requires_occupancy()
-            || selectors
-                .iter()
-                .any(|(_, selector)| selector.reads_active_requests())
-        {
+            || selectors.iter().any(|(_, selector)| {
+                selector.reads_active_requests() || selector.reads_worker_metrics()
+            }) {
             Some(get_or_create_routing_occupancy_state(&client.endpoint).await)
         } else {
             None
@@ -381,15 +388,15 @@ mod tests {
         };
         let selectors = test_selectors();
         assert_eq!(
-            modes(resolve_selectors(RouterMode::KV, Some(&selectors)).unwrap()),
+            modes(resolve_selectors(RouterMode::KV, Some(&selectors), None).unwrap()),
             [RouterMode::RoundRobin, RouterMode::Random]
         );
         assert_eq!(
-            modes(resolve_selectors(RouterMode::RoundRobin, Some(&selectors)).unwrap()),
+            modes(resolve_selectors(RouterMode::RoundRobin, Some(&selectors), None).unwrap()),
             [RouterMode::RoundRobin, RouterMode::Random]
         );
         assert_eq!(
-            modes(resolve_selectors(RouterMode::LeastLoaded, Some(&selectors)).unwrap()),
+            modes(resolve_selectors(RouterMode::LeastLoaded, Some(&selectors), None).unwrap()),
             [
                 RouterMode::LeastLoaded,
                 RouterMode::DeviceAwareWeighted,
@@ -398,7 +405,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            modes(resolve_selectors(RouterMode::DeviceAwareWeighted, Some(&selectors)).unwrap()),
+            modes(
+                resolve_selectors(RouterMode::DeviceAwareWeighted, Some(&selectors), None).unwrap()
+            ),
             [
                 RouterMode::DeviceAwareWeighted,
                 RouterMode::LeastLoaded,
@@ -407,11 +416,11 @@ mod tests {
             ]
         );
         assert!(
-            resolve_selectors(RouterMode::Direct, None)
+            resolve_selectors(RouterMode::Direct, None, None)
                 .unwrap()
                 .is_empty()
         );
-        assert!(resolve_selectors(RouterMode::RoundRobin, None).is_err());
+        assert!(resolve_selectors(RouterMode::RoundRobin, None, None).is_err());
     }
 
     /// A monitor that records whether the router started it.
