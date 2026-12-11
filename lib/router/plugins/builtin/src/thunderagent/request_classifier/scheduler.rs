@@ -18,6 +18,7 @@
 //! record never carries one router's stale copy of another router's turn.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
@@ -258,10 +259,11 @@ pub(crate) struct State {
     dirty_programs: HashSet<String>,
     /// The version each ended session was removed at and when to forget it, so an older
     /// record that arrives late does not bring the session back.
-    tombstones: HashMap<String, (ProgramVersion, Instant)>,
+    tombstones: HashMap<Arc<str>, (ProgramVersion, Instant)>,
     /// The tombstones in the order they were recorded. Retention is one constant, so that is
     /// also the order they expire in: expiring pops a prefix instead of scanning the map.
-    tombstone_expiry: VecDeque<(Instant, String)>,
+    /// A tombstone's key is one allocation, shared with the map.
+    tombstone_expiry: VecDeque<(Instant, Arc<str>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -311,13 +313,14 @@ impl State {
 
     /// Records that `session_id` ended at `version`. At the program limit the oldest
     /// tombstone makes way, so the map is bounded like the ledger it guards.
-    fn record_tombstone(&mut self, session_id: String, version: ProgramVersion, now: Instant) {
+    fn record_tombstone(&mut self, session_id: &str, version: ProgramVersion, now: Instant) {
         if self.tombstone_expiry.len() >= self.config.max_tracked_requests {
             self.drop_oldest_tombstone();
         }
         let expires_at = now + self.config.session_retention();
+        let session_id: Arc<str> = Arc::from(session_id);
         self.tombstone_expiry
-            .push_back((expires_at, session_id.clone()));
+            .push_back((expires_at, Arc::clone(&session_id)));
         self.tombstones.insert(session_id, (version, expires_at));
     }
 
@@ -340,10 +343,10 @@ impl State {
         // back has no tombstone.
         if self
             .tombstones
-            .get(&session_id)
+            .get(&*session_id)
             .is_some_and(|(_, current)| *current <= expires_at)
         {
-            self.tombstones.remove(&session_id);
+            self.tombstones.remove(&*session_id);
         }
     }
 
@@ -368,11 +371,11 @@ impl State {
             let state = match self.programs.get_mut(&session_id) {
                 Some(program) => {
                     program.version = version;
-                    self.tombstones.remove(&session_id);
+                    self.tombstones.remove(session_id.as_str());
                     program.to_wire_state(now)
                 }
                 None => {
-                    self.record_tombstone(session_id.clone(), version, now);
+                    self.record_tombstone(&session_id, version, now);
                     ProgramWireState::Tombstone
                 }
             };
@@ -400,15 +403,16 @@ impl State {
         self.next_sequence = self.next_sequence.max(version.sequence.saturating_add(1));
         self.expire_tombstones(now);
 
+        // Each map is read once for the session id, under the ledger lock.
         let held = self
             .programs
             .get(&session_id)
             .map(|program| (program.version, program.booked_charge));
-        let current_version = held.map(|(version, _)| version).max(
-            self.tombstones
-                .get(&session_id)
-                .map(|(version, _)| *version),
-        );
+        let tombstone = self
+            .tombstones
+            .get(session_id.as_str())
+            .map(|(version, _)| *version);
+        let current_version = held.map(|(version, _)| version).max(tombstone);
         if current_version.is_some_and(|current| version <= current) {
             return false;
         }
@@ -419,8 +423,9 @@ impl State {
         }
         let charge_before = held.and_then(|(_, charge)| charge);
         let next_expiry = self.next_retention_expiry;
+        let queued = self.queued.contains_key(&session_id);
 
-        let removed = match state {
+        let charge_after = match state {
             ProgramWireState::Live {
                 status,
                 lifecycle,
@@ -430,7 +435,9 @@ impl State {
                 marked_for_pause,
                 acting_age_ms,
             } => {
-                self.tombstones.remove(&session_id);
+                if tombstone.is_some() {
+                    self.tombstones.remove(session_id.as_str());
+                }
                 let assigned_worker = assigned_worker
                     .map(|(worker_id, dp_rank)| WorkerWithDpRank::new(worker_id, dp_rank));
                 let local_turn = self.in_flight.contains_key(&session_id);
@@ -457,35 +464,35 @@ impl State {
                 };
                 // A program this router already holds is changed where it stands, so its
                 // charge and its index entries move only when the record moves them.
-                if self
-                    .update_program_inner(&session_id, false, apply)
-                    .is_none()
+                let charge_after = match self.update_program_inner(&session_id, false, apply) {
+                    Some(((), charge)) => charge,
+                    None => {
+                        let mut program = Program::new(token_total);
+                        apply(&mut program);
+                        self.insert_program_inner(session_id, program, false)
+                    }
+                };
+                // A session with a turn here, in flight or queued, has no deadline. Any other
+                // was just left without progress, so its deadline is the one
+                // `resolve_retention_deadline` gives such a program, read from the record.
+                if !(local_turn || queued)
+                    && let Some(since) = acting_since.or(peer_turn_since)
                 {
-                    let mut program = Program::new(token_total);
-                    apply(&mut program);
-                    self.insert_program_inner(session_id.clone(), program, false);
+                    self.expire_by(since + self.config.session_retention());
                 }
-                self.schedule_retention_expiry(&session_id, now);
-                false
+                charge_after
             }
             ProgramWireState::Tombstone => {
                 self.remove_program_inner(&session_id, false);
-                true
+                self.record_tombstone(&session_id, version, now);
+                None
             }
         };
-        let charge_after = self
-            .programs
-            .get(&session_id)
-            .and_then(|program| program.booked_charge);
         // A head the gate holds is a turn this ledger queued: with none, nothing can go.
-        let wake = !self.queued.is_empty()
+        !self.queued.is_empty()
             && (freed_room(charge_before, charge_after)
-                || self.queued.contains_key(&session_id)
-                || self.next_retention_expiry != next_expiry);
-        if removed {
-            self.record_tombstone(session_id, version, now);
-        }
-        wake
+                || queued
+                || self.next_retention_expiry != next_expiry)
     }
 
     /// Records a classified request. The gate decides when it goes.
@@ -1041,20 +1048,23 @@ impl State {
         update: impl FnOnce(&mut Program) -> R,
     ) -> Option<R> {
         self.update_program_inner(session_id, true, update)
+            .map(|(result, _)| result)
     }
 
     /// Changes a program and keeps the charges, indexes, and counts in step. `announce` sends
-    /// the result to the peer routers.
+    /// the result to the peer routers. Returns the update's result with the program's charge
+    /// after it.
     fn update_program_inner<R>(
         &mut self,
         session_id: &str,
         announce: bool,
         update: impl FnOnce(&mut Program) -> R,
-    ) -> Option<R> {
+    ) -> Option<(R, Option<(WorkerWithDpRank, usize)>)> {
         let program = self.programs.get_mut(session_id)?;
         let before = program.booked_charge;
         let indexed_before = indexed_worker(program);
         let marked_before = program.marked_for_pause;
+        let paused_before = program.lifecycle == ProgramLifecycle::Paused;
         let result = update(program);
         let after = program_charge(&self.config, program);
         program.booked_charge = after;
@@ -1072,15 +1082,15 @@ impl State {
             self.unindex(indexed_before, session_id);
             self.index(indexed_after, session_id);
         }
-        if !paused {
-            self.paused_programs.remove(session_id);
-        } else if !self.paused_programs.contains(session_id) {
+        if paused && !paused_before {
             self.paused_programs.insert(session_id.to_owned());
+        } else if paused_before && !paused {
+            self.paused_programs.remove(session_id);
         }
         if announce {
             self.mark_dirty(session_id);
         }
-        Some(result)
+        Some((result, after))
     }
 
     /// Queues `session_id`'s program, or its removal, for the peer routers. A program that
@@ -1116,7 +1126,13 @@ impl State {
         self.insert_program_inner(session_id, program, true);
     }
 
-    fn insert_program_inner(&mut self, session_id: String, mut program: Program, mark_dirty: bool) {
+    /// Returns the charge the program was booked at.
+    fn insert_program_inner(
+        &mut self,
+        session_id: String,
+        mut program: Program,
+        mark_dirty: bool,
+    ) -> Option<(WorkerWithDpRank, usize)> {
         let charge = program_charge(&self.config, &program);
         program.booked_charge = charge;
         let indexed = indexed_worker(&program);
@@ -1132,6 +1148,7 @@ impl State {
         }
         self.programs.insert(session_id, program);
         self.add_charge(charge);
+        charge
     }
 
     fn remove_program(&mut self, session_id: &str) -> Option<Program> {
@@ -1475,6 +1492,11 @@ impl State {
         else {
             return;
         };
+        self.expire_by(deadline);
+    }
+
+    /// Brings the next retention expiry forward to `deadline` when that is sooner.
+    fn expire_by(&mut self, deadline: Instant) {
         self.next_retention_expiry = Some(
             self.next_retention_expiry
                 .map_or(deadline, |next| next.min(deadline)),
@@ -2441,7 +2463,7 @@ mod tests {
         // At the limit the oldest tombstone makes way for a new one.
         state.apply_remote_event(tombstone("d", 10), after(40));
         state.apply_remote_event(tombstone("e", 11), after(40));
-        let mut kept: Vec<_> = state.tombstones.keys().cloned().collect();
+        let mut kept: Vec<_> = state.tombstones.keys().map(|key| key.to_string()).collect();
         kept.sort_unstable();
         assert_eq!(kept, ["d", "e"]);
         assert_eq!(state.tombstone_expiry.len(), 2);
