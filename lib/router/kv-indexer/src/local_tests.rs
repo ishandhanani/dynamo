@@ -392,7 +392,7 @@ mod local_indexer_tests {
         drop(indexer.begin_session_request("overflow", Some(0), capacity as u64, 1));
 
         let recorded: std::collections::HashSet<String> = indexer
-            .session_affinity_snapshot()
+            .session_affinity_snapshot(None)
             .into_iter()
             .map(|entry| entry.session_id)
             .collect();
@@ -411,7 +411,7 @@ mod local_indexer_tests {
             4,
         );
         let idle_ms = |indexer: &LocalKvIndexer| {
-            let sessions = indexer.session_affinity_snapshot();
+            let sessions = indexer.session_affinity_snapshot(None);
             assert_eq!(sessions.len(), 1);
             sessions[0].idle_ms
         };
@@ -431,7 +431,7 @@ mod local_indexer_tests {
         // A request stamped with an older version keeps the newer binding and still counts
         // as activity.
         let stale = indexer.begin_session_request("s", Some(3), 5, 1);
-        let session = indexer.session_affinity_snapshot().remove(0);
+        let session = indexer.session_affinity_snapshot(None).remove(0);
         assert_eq!(
             (session.sequence, session.dp_rank, session.idle_ms),
             (10, Some(0), 0)
@@ -443,6 +443,94 @@ mod local_indexer_tests {
             idle <= before_end.elapsed().as_millis() as u64,
             "idle_ms = {idle}"
         );
+    }
+
+    #[tokio::test]
+    async fn worker_session_snapshot_leaves_out_sessions_idle_past_the_limit() {
+        let indexer = LocalKvIndexer::new(
+            CancellationToken::new(),
+            16,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            4,
+        );
+        drop(indexer.begin_session_request("idle", Some(0), 1, 1));
+        let _in_flight = indexer.begin_session_request("busy", Some(0), 2, 1);
+        std::thread::sleep(Duration::from_millis(20));
+
+        let sessions = |max_idle: Option<Duration>| {
+            let mut ids: Vec<String> = indexer
+                .session_affinity_snapshot(max_idle)
+                .into_iter()
+                .map(|entry| entry.session_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(sessions(None), ["busy", "idle"]);
+        assert_eq!(sessions(Some(Duration::from_secs(60))), ["busy", "idle"]);
+        // 20 ms idle is past a 10 ms limit; a session with a request in flight never is.
+        assert_eq!(sessions(Some(Duration::from_millis(10))), ["busy"]);
+    }
+
+    /// `WorkerKvQueryKind` is an N-2 wire type. A worker older than `SessionSnapshot` cannot
+    /// decode the request at all, so it sends no reply and the router's query times out.
+    #[test]
+    fn session_snapshot_query_does_not_decode_on_a_reader_without_the_kind() {
+        #[derive(serde::Deserialize, Default, Debug)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyKind {
+            #[default]
+            Recovery,
+            StateAgentRecovery,
+            Status,
+        }
+        #[derive(serde::Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct LegacyWorkerKvQueryRequest {
+            worker_id: WorkerId,
+            dp_rank: DpRank,
+            start_event_id: Option<u64>,
+            end_event_id: Option<u64>,
+            #[serde(default)]
+            supports_tree_dump_failed: bool,
+            #[serde(default)]
+            kind: LegacyKind,
+        }
+
+        let request = WorkerKvQueryRequest {
+            worker_id: 7,
+            dp_rank: 0,
+            start_event_id: None,
+            end_event_id: None,
+            supports_tree_dump_failed: true,
+            kind: WorkerKvQueryKind::SessionSnapshot {
+                max_idle_ms: Some(60_000),
+            },
+        };
+        let msgpack = rmp_serde::to_vec_named(&request).unwrap();
+        let json = serde_json::to_vec(&request).unwrap();
+        assert!(rmp_serde::from_slice::<LegacyWorkerKvQueryRequest>(&msgpack).is_err());
+        assert!(serde_json::from_slice::<LegacyWorkerKvQueryRequest>(&json).is_err());
+
+        // Both codecs round-trip on a current reader, and a request without the limit
+        // decodes as "no limit".
+        for decoded in [
+            rmp_serde::from_slice::<WorkerKvQueryRequest>(&msgpack).unwrap(),
+            serde_json::from_slice::<WorkerKvQueryRequest>(&json).unwrap(),
+        ] {
+            assert!(matches!(
+                decoded.kind,
+                WorkerKvQueryKind::SessionSnapshot {
+                    max_idle_ms: Some(60_000)
+                }
+            ));
+        }
+        let unlimited: WorkerKvQueryKind =
+            serde_json::from_str(r#"{"session_snapshot":{}}"#).unwrap();
+        assert!(matches!(
+            unlimited,
+            WorkerKvQueryKind::SessionSnapshot { max_idle_ms: None }
+        ));
     }
 
     #[test]

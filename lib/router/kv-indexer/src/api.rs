@@ -91,7 +91,12 @@ pub enum WorkerKvQueryKind {
         expected_attachment_generation: Option<u64>,
     },
     /// Pull-only snapshot of session-affinity bindings recorded on this worker.
-    SessionSnapshot,
+    SessionSnapshot {
+        /// The asking router's session TTL. The worker leaves out sessions idle for this
+        /// long or longer, which that router would discard; `None` returns every session.
+        #[serde(default)]
+        max_idle_ms: Option<u64>,
+    },
 }
 
 /// Request to query a worker's local KV indexer.

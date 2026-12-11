@@ -157,10 +157,12 @@ impl WorkerQueryTransport for RuntimeWorkerQueryTransport {
 }
 
 /// Query every discovered `worker_kv_query_source_*` endpoint on `component` for its
-/// recorded session-affinity snapshot. Older N-2 workers that do not understand
+/// recorded session-affinity snapshot, leaving out sessions idle for `max_idle` or longer.
+/// Older N-2 workers that do not understand
 /// `WorkerKvQueryKind::SessionSnapshot` are skipped gracefully.
 pub async fn recover_worker_session_affinity(
     component: &Component,
+    max_idle: Duration,
     timeout: Duration,
 ) -> Result<Vec<(WorkerId, WorkerSessionAffinityEntry)>> {
     const WORKER_KV_QUERY_ENDPOINT_PREFIX: &str = "worker_kv_query_source_";
@@ -193,7 +195,9 @@ pub async fn recover_worker_session_affinity(
             start_event_id: None,
             end_event_id: None,
             supports_tree_dump_failed: true,
-            kind: WorkerKvQueryKind::SessionSnapshot,
+            kind: WorkerKvQueryKind::SessionSnapshot {
+                max_idle_ms: Some(max_idle.as_millis() as u64),
+            },
         };
         match tokio::time::timeout(timeout, transport.query(instance, request)).await {
             Ok(Ok(WorkerKvQueryResponse::SessionSnapshot {

@@ -41,9 +41,11 @@ impl ReplicaSyncRuntime {
         let recovered_table = table.downgrade();
         let component = client.endpoint.component().clone();
         let accept_instances = client.instance_source.as_ref().clone();
+        let ttl = table.ttl();
         tokio::spawn(async move {
             match dynamo_state_sync::indexer::recover_worker_session_affinity(
                 &component,
+                ttl,
                 std::time::Duration::from_secs(2),
             )
             .await

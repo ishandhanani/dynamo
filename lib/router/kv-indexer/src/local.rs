@@ -433,8 +433,12 @@ impl LocalKvIndexer {
 
     /// Snapshot session-affinity bindings currently recorded on this worker. `idle_ms` is the
     /// time since the session's last request ended, on the worker's monotonic clock, and 0
-    /// while a request of the session is in flight.
-    pub fn session_affinity_snapshot(&self) -> Vec<WorkerSessionAffinityEntry> {
+    /// while a request of the session is in flight. Sessions idle for `max_idle` or longer
+    /// are left out.
+    pub fn session_affinity_snapshot(
+        &self,
+        max_idle: Option<Duration>,
+    ) -> Vec<WorkerSessionAffinityEntry> {
         let now = Instant::now();
         // Requests take this lock: copy pointers and integers while holding it, and build the
         // wire strings after it is released.
@@ -443,19 +447,22 @@ impl LocalKvIndexer {
             .lock()
             .entries
             .iter()
-            .map(|(session_id, entry)| {
+            .filter_map(|(session_id, entry)| {
                 let idle = if entry.in_flight > 0 {
                     Duration::ZERO
                 } else {
                     now.saturating_duration_since(entry.idle_since)
                 };
-                (
+                if max_idle.is_some_and(|max_idle| idle >= max_idle) {
+                    return None;
+                }
+                Some((
                     Arc::clone(session_id),
                     entry.dp_rank,
                     entry.sequence,
                     entry.writer_id,
                     idle,
-                )
+                ))
             })
             .collect();
         rows.into_iter()

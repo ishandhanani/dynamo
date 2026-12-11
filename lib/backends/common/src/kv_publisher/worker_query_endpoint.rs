@@ -159,11 +159,13 @@ impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, an
             request
         );
 
-        if matches!(request.kind, WorkerKvQueryKind::SessionSnapshot) {
+        if let WorkerKvQueryKind::SessionSnapshot { max_idle_ms } = request.kind {
             return Ok(single_response(
                 WorkerKvQueryResponse::SessionSnapshot {
                     worker_id: self.worker_id,
-                    sessions: self.local_indexer.session_affinity_snapshot(),
+                    sessions: self.local_indexer.session_affinity_snapshot(
+                        max_idle_ms.map(std::time::Duration::from_millis),
+                    ),
                 },
                 ctx.context(),
             ));
@@ -248,7 +250,7 @@ impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, an
             }
             WorkerKvQueryKind::Recovery
             | WorkerKvQueryKind::Status { .. }
-            | WorkerKvQueryKind::SessionSnapshot => None,
+            | WorkerKvQueryKind::SessionSnapshot { .. } => None,
         };
 
         let recovery_attachment = if let Some((expected, expected_generation)) =
@@ -748,7 +750,7 @@ mod tests {
             start_event_id: None,
             end_event_id: None,
             supports_tree_dump_failed: true,
-            kind: WorkerKvQueryKind::SessionSnapshot,
+            kind: WorkerKvQueryKind::SessionSnapshot { max_idle_ms: None },
         });
         let mut out = engine.generate(req).await.unwrap();
         let reply = out.next().await.unwrap();
@@ -765,6 +767,26 @@ mod tests {
                 assert_eq!(sessions[1].session_id, "sess-b");
                 assert_eq!(sessions[1].dp_rank, Some(1));
                 assert_eq!(sessions[1].sequence, 20);
+            }
+            other => panic!("expected SessionSnapshot, got {other:?}"),
+        }
+
+        // The asking router's TTL bounds the reply: with a limit of 0 every idle session
+        // is left out.
+        let req = SingleIn::new(WorkerKvQueryRequest {
+            worker_id: 42,
+            dp_rank: 0,
+            start_event_id: None,
+            end_event_id: None,
+            supports_tree_dump_failed: true,
+            kind: WorkerKvQueryKind::SessionSnapshot {
+                max_idle_ms: Some(0),
+            },
+        });
+        let mut out = engine.generate(req).await.unwrap();
+        match out.next().await.unwrap().0 {
+            WorkerKvQueryResponse::SessionSnapshot { sessions, .. } => {
+                assert!(sessions.is_empty(), "{sessions:?}");
             }
             other => panic!("expected SessionSnapshot, got {other:?}"),
         }
