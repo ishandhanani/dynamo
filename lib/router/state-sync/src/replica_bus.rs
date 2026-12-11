@@ -704,6 +704,29 @@ struct TopicBusState {
     topics: Mutex<HashSet<String>>,
     /// Failed transport starts, over every topic.
     start_failures: AtomicU64,
+    /// Transport starts a test still wants to fail.
+    #[cfg(test)]
+    injected_start_failures: AtomicU64,
+}
+
+#[cfg(test)]
+impl TopicBusState {
+    /// Fails `started` while a test has start failures left to inject.
+    fn fail_if_injected(
+        &self,
+        started: Result<EventPlaneSubjectBus>,
+    ) -> Result<EventPlaneSubjectBus> {
+        let inject = self
+            .injected_start_failures
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if inject {
+            anyhow::bail!("transport start failure injected by a test");
+        }
+        started
+    }
 }
 
 /// Multi-topic [`ReplicaBus`] over Dynamo's event plane for router plugins.
@@ -750,6 +773,8 @@ impl EventPlaneTopicBus {
             state: Arc::new(TopicBusState {
                 topics: Mutex::new(HashSet::new()),
                 start_failures: AtomicU64::new(0),
+                #[cfg(test)]
+                injected_start_failures: AtomicU64::new(0),
             }),
         })
     }
@@ -791,7 +816,7 @@ impl EventPlaneTopicBus {
         self.runtime.spawn(async move {
             let mut retry_delay = TOPIC_START_RETRY_MIN;
             let bus = loop {
-                let error = match EventPlaneSubjectBus::start_with_config(
+                let started = EventPlaneSubjectBus::start_with_config(
                     endpoint.clone(),
                     Arc::clone(&topic_arc),
                     EventPlaneBusConfig {
@@ -802,8 +827,10 @@ impl EventPlaneTopicBus {
                         ..EventPlaneBusConfig::default()
                     },
                 )
-                .await
-                {
+                .await;
+                #[cfg(test)]
+                let started = task_state.fail_if_injected(started);
+                let error = match started {
                     Ok(bus) => break bus,
                     Err(error) => error,
                 };
@@ -866,8 +893,16 @@ impl EventPlaneTopicBus {
 
 #[cfg(test)]
 impl EventPlaneTopicBus {
-    fn start_failures(&self) -> u64 {
-        self.state.start_failures.load(Ordering::Relaxed)
+    /// Makes the next `count` transport starts on this bus fail.
+    fn fail_next_starts(&self, count: u64) {
+        self.state
+            .injected_start_failures
+            .store(count, Ordering::Relaxed);
+    }
+
+    /// How many injected start failures have not happened yet.
+    fn start_failures_left(&self) -> u64 {
+        self.state.injected_start_failures.load(Ordering::Relaxed)
     }
 }
 
@@ -1133,29 +1168,23 @@ mod tests {
                     .expect("topic bus B");
                 let (pub_b, _sub_b) = bus_b.open_channel(TOPIC).unwrap().split();
 
-                // A's topic opens while the fan-in setting is unreadable, so its transport
-                // fails to start. The open has already succeeded, and the topic stays A's.
-                let channel = temp_env::async_with_vars(
-                    [(crate::direct_zmq_sub_pool::ENDPOINTS_PER_SUB_ENV, Some("0"))],
-                    async {
-                        let channel = bus_a.open_channel(TOPIC).unwrap();
-                        tokio::time::timeout(Duration::from_secs(5), async {
-                            while bus_a.start_failures() == 0 {
-                                tokio::time::sleep(Duration::from_millis(5)).await;
-                            }
-                        })
-                        .await
-                        .expect("the first start should fail");
-                        assert!(matches!(
-                            bus_a.open_channel(TOPIC),
-                            Err(ReplicaBusError::DuplicateTopic(_))
-                        ));
-                        channel
-                    },
-                )
-                .await;
+                // A's first two transport starts fail. The open has already succeeded, and the
+                // topic stays A's while its start is retried.
+                bus_a.fail_next_starts(2);
+                let channel = bus_a.open_channel(TOPIC).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while bus_a.start_failures_left() > 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the failed start should be retried");
+                assert!(matches!(
+                    bus_a.open_channel(TOPIC),
+                    Err(ReplicaBusError::DuplicateTopic(_))
+                ));
 
-                // With the setting readable again a later attempt starts the transport.
+                // The third attempt starts the transport.
                 let (_pub_a, mut sub_a) = channel.split();
                 let received = tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
