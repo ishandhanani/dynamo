@@ -392,8 +392,6 @@ impl PrefillRouter {
                 })
                 .await?;
 
-            // Requests fail closed until this binding is built, so the table does not
-            // wait for the workers' recorded sessions.
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
                 routing.session_affinity_mode,
@@ -416,8 +414,6 @@ impl PrefillRouter {
                 &routing.kv_router_config.unwrap_or_default(),
                 &[dynamo_router_protocol::worker_type::WorkerType::Prefill],
             )?;
-            // Requests fail closed until this binding is built, so the table does not
-            // wait for the workers' recorded sessions.
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
                 routing.session_affinity_mode,
