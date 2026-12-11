@@ -149,10 +149,9 @@ impl WorkerQueryTransport for RuntimeWorkerQueryTransport {
             supports_tree_dump_failed: true,
             kind: WorkerKvQueryKind::Recovery,
         };
-        let response = self.query(target, request).await.with_context(|| {
+        self.query(target, request).await.with_context(|| {
             format!("worker KV recovery query failed for worker {worker_id} rank {dp_rank}")
-        })?;
-        Ok(response)
+        })
     }
 }
 
