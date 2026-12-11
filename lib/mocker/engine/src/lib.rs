@@ -938,25 +938,26 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let native_sglang_terminal = native_sglang.is_some();
 
         let dp_rank = self.resolve_dp_rank(&request);
-        // Recorded on entry: the router binds the session to this worker for every outcome
-        // below that returns a stream. The hold lives as long as that stream.
-        let session_request = request
-            .routing
-            .as_ref()
-            .and_then(|routing| routing.session_affinity.as_ref())
-            .and_then(|stamp| {
-                let indexer = self
-                    .session_indexers
-                    .get()?
-                    .get(dp_rank as usize)?
-                    .as_ref()?;
-                Some(indexer.begin_session_request(
-                    &stamp.session_id,
-                    request.routing.as_ref().and_then(|r| r.dp_rank),
-                    stamp.sequence,
-                    stamp.writer_id,
-                ))
-            });
+        // The router binds the session when a stream comes back, an error stream included,
+        // and not when this returns `Err`. So the stamp is recorded where a stream is returned
+        // and never on entry: an `Err` must leave no record for a later router to recover.
+        // The error stream returned above, before a rank is chosen, records nothing: no rank
+        // served that request.
+        let record_session = || {
+            let routing = request.routing.as_ref()?;
+            let stamp = routing.session_affinity.as_ref()?;
+            let indexer = self
+                .session_indexers
+                .get()?
+                .get(dp_rank as usize)?
+                .as_ref()?;
+            Some(indexer.begin_session_request(
+                &stamp.session_id,
+                routing.dp_rank,
+                stamp.sequence,
+                stamp.writer_id,
+            ))
+        };
 
         // A client can pick dp_rank with `x-dynamo-dp-rank` plus an explicit worker.
         if dp_rank >= self.engine_args.dp_size {
@@ -974,6 +975,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             1
         } else {
             let Some(max_tokens) = request.stop_conditions.max_tokens else {
+                drop(record_session());
                 return Ok(error_stream(
                     &ctx,
                     invalid_argument(
@@ -1040,6 +1042,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             && let Err(message) =
                 metadata.validate_candidate_output_budget(effective_max_output_tokens)
         {
+            drop(record_session());
             return Ok(error_stream(
                 &ctx,
                 invalid_argument(message.clone(), message),
@@ -1504,6 +1507,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
 
         let mut completion_tokens = 0_usize;
         let mut cached_tokens = None;
+        let session_request = record_session();
         let stream = UnboundedReceiverStream::new(stream_rx).map(move |mut output| {
             // Captured so the session stays in flight until this stream is dropped.
             let _ = &session_request;
@@ -1912,6 +1916,107 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(in_flight().is_empty());
         assert_eq!(indexer.session_affinity_snapshot(None).len(), 1);
+    }
+
+    /// The router binds a session when a stream comes back, an error stream included, and
+    /// not when the request fails with `Err`. Only the first may leave a record, or a later
+    /// router recovers a binding that no router ever had.
+    #[tokio::test]
+    async fn only_a_stamped_request_that_gets_a_stream_is_recorded() {
+        use dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp;
+
+        let args = MockerConfig::from_value(serde_json::json!({
+            "engine": {
+                "worker_type": WorkerType::Decode,
+                "block_size": 4,
+                "num_gpu_blocks": 64,
+                "max_num_batched_tokens": 64,
+                "speedup_ratio": 1000.0
+            }
+        }))
+        .unwrap();
+        let live = LiveEngine::start(args.clone(), 0).unwrap();
+        let engine = MockerExecutionContext::new(args);
+        assert!(engine.engines.set(vec![live]).is_ok());
+
+        let drt = DistributedRuntime::new(
+            dynamo_runtime::Runtime::from_current().unwrap(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let endpoint = drt
+            .namespace(format!("mocker-session-{}", Uuid::new_v4()))
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let publisher =
+            KvEventPublisher::new_with_local_indexer(endpoint, 4, None, true, 0, None).unwrap();
+        let indexer = publisher.local_indexer().expect("local indexer");
+        assert!(
+            engine
+                .session_indexers
+                .set(vec![Some(indexer.clone())])
+                .is_ok()
+        );
+        let stamped = |mut request: PreprocessedRequest, session_id: &str| {
+            request.routing_mut().session_affinity = Some(SessionAffinityStamp {
+                session_id: session_id.to_string(),
+                sequence: 7,
+                writer_id: 1,
+            });
+            SingleIn::new(request)
+        };
+        let recorded = || {
+            let mut ids: Vec<String> = indexer
+                .session_affinity_snapshot(None)
+                .into_iter()
+                .map(|entry| entry.session_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        // A disaggregated request with bootstrap info and no handoff id fails before any
+        // stream exists.
+        let refused = stamped(dp_rank_request(Some(1), None), "refused");
+        assert!(engine.generate(refused).await.is_err());
+        assert!(recorded().is_empty());
+
+        // A client-input error comes back as a stream of that one error.
+        let mut bad_input = decode_request(3, 1);
+        bad_input.stop_conditions.max_tokens = None;
+        let mut stream = engine
+            .generate(stamped(bad_input, "error-stream"))
+            .await
+            .unwrap();
+        assert!(stream.next().await.unwrap().err().is_some());
+        assert_eq!(recorded(), ["error-stream"]);
+    }
+
+    /// A request that names no rank takes the next one in turn. Serving it and recording
+    /// its session is one turn: a second one would serve the request on one rank and record
+    /// its session on another, and skip a rank for the next request.
+    #[tokio::test]
+    async fn stamped_request_without_a_rank_takes_one_turn_of_the_rank_rotation() {
+        use dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp;
+
+        let engine = dp_rank_engine(EngineType::Vllm, WorkerType::Aggregated, 2);
+        for turn in 1..=4 {
+            // Without `max_tokens` the mocker answers with an error stream as soon as it has
+            // chosen the rank, so no live engine is needed.
+            let mut request = decode_request(3, 1);
+            request.stop_conditions.max_tokens = None;
+            request.routing_mut().session_affinity = Some(SessionAffinityStamp {
+                session_id: "s".to_string(),
+                sequence: 7,
+                writer_id: 1,
+            });
+            let mut stream = engine.generate(SingleIn::new(request)).await.unwrap();
+            assert!(stream.next().await.unwrap().err().is_some());
+            assert_eq!(engine.unset_dp_rank_counter.load(Ordering::Relaxed), turn);
+        }
     }
 
     #[tokio::test]
