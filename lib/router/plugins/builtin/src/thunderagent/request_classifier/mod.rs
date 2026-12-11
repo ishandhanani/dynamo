@@ -139,9 +139,12 @@ impl Inner {
             StateSyncEvent::Delta { item: records, .. } => {
                 let now = Instant::now();
                 let mut state = self.state.lock();
-                records.into_iter().fold(false, |wake, record| {
-                    state.apply_remote_event(record, now) || wake
-                })
+                // Every record is applied, so this is not `any`, which stops at the first wake.
+                let mut wake = false;
+                for record in records {
+                    wake |= state.apply_remote_event(record, now);
+                }
+                wake
             }
             StateSyncEvent::SequenceGap { source_id, missing } => {
                 // Reported on the transport's reader task, once per gap: under sustained loss
