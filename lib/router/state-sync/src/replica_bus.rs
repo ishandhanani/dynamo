@@ -515,32 +515,13 @@ impl EventPlaneSubjectBus {
             }));
         }
 
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
-        let publisher_cancel = self.tasks.cancel.clone();
-        let publisher_slot = Arc::clone(&self.tasks.publisher_slot);
-        let subject = Arc::clone(&self.subject);
-        let publisher_task = rt.spawn(async move {
-            loop {
-                let payload = tokio::select! {
-                    _ = publisher_cancel.cancelled() => break,
-                    payload = outbound_rx.recv() => match payload {
-                        Some(payload) => payload,
-                        None => break,
-                    },
-                };
-                let Some(publisher) = publisher_slot.load_full() else {
-                    break;
-                };
-                if let Err(error) = publisher.publish_bytes_ref(payload.as_ref()).await {
-                    tracing::trace!(
-                        %error,
-                        subject = subject.as_ref(),
-                        "failed to publish best-effort replica event"
-                    );
-                }
-            }
-            publisher_slot.store(None);
-        });
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
+        let publisher_task = rt.spawn(forward_outbound(
+            self.tasks.cancel.clone(),
+            Arc::clone(&self.tasks.publisher_slot),
+            Arc::clone(&self.subject),
+            outbound_rx,
+        ));
         *task_slot = Some(publisher_task);
         drop(task_slot);
 
@@ -628,6 +609,37 @@ impl ReplicaBus for EventPlaneSubjectBus {
             }),
         )
     }
+}
+
+/// Publishes the queued frames until the bus is cancelled, the queue closes, or the publisher
+/// is released, then releases the publisher. The publish is awaited in place: no boxed future
+/// per frame.
+async fn forward_outbound(
+    cancel: CancellationToken,
+    publisher_slot: Arc<ArcSwapOption<EventPublisher>>,
+    subject: Arc<str>,
+    mut outbound_rx: mpsc::Receiver<Bytes>,
+) {
+    loop {
+        let payload = tokio::select! {
+            _ = cancel.cancelled() => break,
+            payload = outbound_rx.recv() => match payload {
+                Some(payload) => payload,
+                None => break,
+            },
+        };
+        let Some(publisher) = publisher_slot.load_full() else {
+            break;
+        };
+        if let Err(error) = publisher.publish_bytes_ref(payload.as_ref()).await {
+            tracing::trace!(
+                %error,
+                subject = subject.as_ref(),
+                "failed to publish best-effort replica event"
+            );
+        }
+    }
+    publisher_slot.store(None);
 }
 
 /// A publisher that reserves its slot in `outbound_tx` before it encodes, so a full or closed
@@ -805,41 +817,27 @@ impl EventPlaneTopicBus {
                 }
                 retry_delay = (retry_delay * 2).min(TOPIC_START_RETRY_MAX);
             };
-            let async_pub = match bus.open_inline_async(topic_arc.as_ref(), on_item) {
-                Ok(Some(publisher)) => publisher,
-                Ok(None) => {
-                    bus.shutdown_now();
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        topic = topic_arc.as_ref(),
-                        "failed to attach inline handler on plugin event-plane topic bus"
-                    );
-                    bus.shutdown_now();
-                    return;
-                }
-            };
-            loop {
-                let payload = tokio::select! {
-                    _ = task_cancel.cancelled() => break,
-                    payload = outbound_rx.recv() => match payload {
-                        Some(payload) => payload,
-                        None => break,
-                    },
-                };
-                if let Err(ReplicaPublishError::Closed) =
-                    async_pub.publish_bytes(payload.as_ref()).await
-                {
-                    break;
-                }
+            if let Err(error) = bus.inbound.attach(topic_arc.as_ref(), on_item) {
+                tracing::warn!(
+                    %error,
+                    topic = topic_arc.as_ref(),
+                    "failed to attach inline handler on plugin event-plane topic bus"
+                );
+                bus.shutdown_now();
+                return;
             }
-            // The publisher is gone, but a subscriber half may still be listening: give up
-            // the outbound side only, and stop the topic when it is closed.
-            async_pub.release_publisher();
+            // Frames go from the opener's queue to the transport in this one task, on the
+            // subject bus's own publisher: no second queue and no trait object in between.
+            forward_outbound(
+                bus.tasks.cancel.clone(),
+                Arc::clone(&bus.tasks.publisher_slot),
+                Arc::clone(&topic_arc),
+                outbound_rx,
+            )
+            .await;
+            // The publisher is gone, but a subscriber half may still be listening: only the
+            // outbound side was given up, and the topic stops when it is closed.
             task_cancel.cancelled().await;
-            async_pub.close();
             bus.shutdown_now();
         });
 
