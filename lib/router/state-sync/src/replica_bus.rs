@@ -753,8 +753,6 @@ pub struct EventPlaneTopicBus {
     replica_id: u64,
     endpoint: Endpoint,
     rcvhwm: i32,
-    outbound_capacity: usize,
-    inbound_capacity: usize,
     runtime: tokio::runtime::Handle,
     cancel: CancellationToken,
     state: Arc<TopicBusState>,
@@ -771,8 +769,6 @@ impl EventPlaneTopicBus {
             replica_id: rand::random::<u64>() | 1,
             endpoint,
             rcvhwm,
-            outbound_capacity: DEFAULT_CHANNEL_CAPACITY,
-            inbound_capacity: DEFAULT_CHANNEL_CAPACITY,
             runtime,
             cancel: cancel.child_token(),
             state: Arc::new(TopicBusState {
@@ -809,11 +805,9 @@ impl EventPlaneTopicBus {
             self.cancel.child_token()
         };
 
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Bytes>(DEFAULT_CHANNEL_CAPACITY);
         let endpoint = self.endpoint.clone();
         let rcvhwm = self.rcvhwm;
-        let outbound_capacity = self.outbound_capacity;
-        let inbound_capacity = self.inbound_capacity;
         let topic_arc: Arc<str> = Arc::from(topic);
         let task_cancel = topic_cancel.clone();
         #[cfg(test)]
@@ -827,8 +821,6 @@ impl EventPlaneTopicBus {
                     Arc::clone(&topic_arc),
                     EventPlaneBusConfig {
                         rcvhwm,
-                        outbound_capacity,
-                        inbound_capacity,
                         cancel: Some(task_cancel.clone()),
                         ..EventPlaneBusConfig::default()
                     },
@@ -944,7 +936,7 @@ impl ReplicaBus for EventPlaneTopicBus {
     }
 
     fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
-        let (tx, rx) = mpsc::channel(self.inbound_capacity);
+        let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
         let handler = pull_channel_handler(tx, Arc::default(), Arc::from(topic));
         let (publisher, close) = self.open_topic(topic, handler)?;
         // The topic closes when the last half of the channel goes, so a caller may keep the
