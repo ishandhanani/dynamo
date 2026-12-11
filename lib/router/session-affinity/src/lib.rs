@@ -800,8 +800,17 @@ impl SessionAffinity {
         version: AffinityVersion,
         idle_ms: u64,
     ) -> ReplicaApplyOutcome {
+        let remaining = self
+            .inner
+            .ttl
+            .saturating_sub(Duration::from_millis(idle_ms));
+        if remaining.is_zero() {
+            // Not applied, but its version still orders the next one this table takes.
+            self.inner.observe_replica_sequence(version.sequence);
+            return ReplicaApplyOutcome::IgnoredExpired;
+        }
         self.inner
-            .apply_recovered_binding(session_id, target, version, idle_ms)
+            .apply_replica_update_with_ttl(session_id, target, version, remaining)
     }
 
     fn validate_session_id(&self, session_id: &str) -> Result<(), AffinityError> {
@@ -946,22 +955,6 @@ impl Inner {
         {
             *replica_ignored = true;
         }
-    }
-
-    fn apply_recovered_binding(
-        &self,
-        session_id: String,
-        target: AffinityTarget,
-        version: AffinityVersion,
-        idle_ms: u64,
-    ) -> ReplicaApplyOutcome {
-        let remaining = self.ttl.saturating_sub(Duration::from_millis(idle_ms));
-        if remaining.is_zero() {
-            // Not applied, but its version still orders the next one this table takes.
-            self.observe_replica_sequence(version.sequence);
-            return ReplicaApplyOutcome::IgnoredExpired;
-        }
-        self.apply_replica_update_with_ttl(session_id, target, version, remaining)
     }
 
     fn apply_replica_update(
