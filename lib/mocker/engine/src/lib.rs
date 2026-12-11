@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use dynamo_backend_common::kv_publisher::{
-    KvEventPublisher, KvEventSourceConfig, WorkerMetricsPublisher,
+    KvEventPublisher, KvEventSourceConfig, LocalKvIndexer, WorkerMetricsPublisher,
 };
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_frontend_protocols::worker::FinishReason;
@@ -173,7 +173,7 @@ impl ResponseReplayTable {
 }
 
 /// Wrapper to adapt KvEventPublisher to the KvCacheEventSink trait
-struct KvEventSinkAdapter(Arc<KvEventPublisher>);
+struct KvEventSinkAdapter(KvEventPublisher);
 
 impl KvCacheEventSink for KvEventSinkAdapter {
     fn publish_batch_with_metadata(&self, events: Vec<RawKvEvent>) -> anyhow::Result<()> {
@@ -301,10 +301,21 @@ struct MockerExecutionContext {
     handoff_tasks: TaskTracker,
     metrics_tasks: TaskTracker,
     native_metrics: Arc<NativeMockerMetrics>,
-    /// Keep per-rank KV event publishers alive and accessible for session-affinity recording.
-    _relay_publishers: OnceCell<Vec<Option<Arc<KvEventPublisher>>>>,
+    /// Keep ZMQ relay publishers alive until their engines finish shutting down.
+    _relay_publishers: OnceCell<Vec<Option<KvEventPublisher>>>,
+    /// Each rank's local KV indexer, when it has one. Stamped requests record their session
+    /// there for a router that boots later.
+    session_indexers: OnceCell<Vec<Option<Arc<LocalKvIndexer>>>>,
     /// Forward pass metrics publisher (kept alive for the engine lifetime).
     _fpm_publisher: OnceCell<dynamo_fpm::FpmDirectPublisher>,
+}
+
+/// What `start_engines` hands back, one entry per rank in each list.
+struct StartedEngines {
+    engines: Vec<LiveEngine>,
+    relay_publishers: Vec<Option<KvEventPublisher>>,
+    session_indexers: Vec<Option<Arc<LocalKvIndexer>>>,
+    handoff_session_permits: Vec<Arc<Semaphore>>,
 }
 
 struct PreparedBootstrap {
@@ -384,6 +395,7 @@ impl MockerExecutionContext {
             metrics_tasks: TaskTracker::new(),
             native_metrics,
             _relay_publishers: OnceCell::new(),
+            session_indexers: OnceCell::new(),
             _fpm_publisher: OnceCell::new(),
         }
     }
@@ -541,16 +553,20 @@ impl MockerExecutionContext {
             }
         };
 
-        let (engines, relay_publishers, handoff_session_permits) =
-            match self.start_engines(kv_endpoint, fpm_sinks).await {
-                Ok(started) => started,
-                Err(error) => {
-                    if let Some(prepared) = prepared_bootstrap.take() {
-                        prepared.shutdown().await;
-                    }
-                    return Err(error);
+        let StartedEngines {
+            engines,
+            relay_publishers,
+            session_indexers,
+            handoff_session_permits,
+        } = match self.start_engines(kv_endpoint, fpm_sinks).await {
+            Ok(started) => started,
+            Err(error) => {
+                if let Some(prepared) = prepared_bootstrap.take() {
+                    prepared.shutdown().await;
                 }
-            };
+                return Err(error);
+            }
+        };
 
         if let Err(error) = Self::start_metrics_publishing(
             &engines,
@@ -575,6 +591,10 @@ impl MockerExecutionContext {
         assert!(
             self._relay_publishers.set(relay_publishers).is_ok(),
             "mocker relay publishers initialized more than once"
+        );
+        assert!(
+            self.session_indexers.set(session_indexers).is_ok(),
+            "mocker session indexers initialized more than once"
         );
         assert!(
             self.handoff_session_permits
@@ -677,20 +697,18 @@ impl MockerExecutionContext {
         &self,
         endpoint: Option<&dynamo_runtime::component::Endpoint>,
         fpm_sinks: Vec<dynamo_mocker::common::protocols::FpmPublisher>,
-    ) -> Result<(
-        Vec<LiveEngine>,
-        Vec<Option<Arc<KvEventPublisher>>>,
-        Vec<Arc<Semaphore>>,
-    )> {
+    ) -> Result<StartedEngines> {
         let args = &self.engine_args;
         let mut engine_configs = Vec::with_capacity(args.dp_size as usize);
         let mut relay_publishers = Vec::with_capacity(args.dp_size as usize);
+        let mut session_indexers = Vec::with_capacity(args.dp_size as usize);
         let mut handoff_session_permits = Vec::with_capacity(args.dp_size as usize);
 
         for (dp_rank, fpm_publisher) in (0..args.dp_size).zip(fpm_sinks) {
-            let (kv_event_publishers, relay_publisher): (
+            let (kv_event_publishers, relay_publisher, session_indexer): (
                 KvEventPublishers,
-                Option<Arc<KvEventPublisher>>,
+                Option<KvEventPublisher>,
+                Option<Arc<LocalKvIndexer>>,
             ) = match endpoint {
                 Some(endpoint) if args.runtime.zmq_kv_events_port.is_some() => {
                     let zmq_port = args.runtime.zmq_kv_events_port.unwrap() + dp_rank as u16;
@@ -725,18 +743,22 @@ impl MockerExecutionContext {
                                 dp_rank,
                                 None,
                             ) {
-                                Ok(publisher) => (
-                                    KvEventPublishers::new(
-                                        None,
-                                        Some(Arc::new(sink) as Arc<dyn RawKvEventSink>),
-                                    ),
-                                    Some(Arc::new(publisher)),
-                                ),
+                                Ok(publisher) => {
+                                    let session_indexer = publisher.local_indexer();
+                                    (
+                                        KvEventPublishers::new(
+                                            None,
+                                            Some(Arc::new(sink) as Arc<dyn RawKvEventSink>),
+                                        ),
+                                        Some(publisher),
+                                        session_indexer,
+                                    )
+                                }
                                 Err(e) => {
                                     tracing::error!(
                                         "Failed to create KV event relay for dp_rank {dp_rank}: {e}"
                                     );
-                                    (KvEventPublishers::default(), None)
+                                    (KvEventPublishers::default(), None, None)
                                 }
                             }
                         }
@@ -744,7 +766,7 @@ impl MockerExecutionContext {
                             tracing::error!(
                                 "Failed to create ZMQ KV event sink for dp_rank {dp_rank}: {e}"
                             );
-                            (KvEventPublishers::default(), None)
+                            (KvEventPublishers::default(), None, None)
                         }
                     }
                 }
@@ -758,25 +780,26 @@ impl MockerExecutionContext {
                         None,
                     ) {
                         Ok(publisher) => {
-                            let publisher = Arc::new(publisher);
+                            let session_indexer = publisher.local_indexer();
                             (
                                 KvEventPublishers::new(
-                                    Some(Arc::new(KvEventSinkAdapter(Arc::clone(&publisher)))
+                                    Some(Arc::new(KvEventSinkAdapter(publisher))
                                         as Arc<dyn KvCacheEventSink>),
                                     None,
                                 ),
-                                Some(publisher),
+                                None,
+                                session_indexer,
                             )
                         }
                         Err(e) => {
                             tracing::error!(
                                 "Failed to create KV event publisher for dp_rank {dp_rank}: {e}"
                             );
-                            (KvEventPublishers::default(), None)
+                            (KvEventPublishers::default(), None, None)
                         }
                     }
                 }
-                None => (KvEventPublishers::default(), None),
+                None => (KvEventPublishers::default(), None, None),
             };
 
             engine_configs.push(LiveEngineConfig {
@@ -784,6 +807,7 @@ impl MockerExecutionContext {
                 fpm_publisher,
             });
             relay_publishers.push(relay_publisher);
+            session_indexers.push(session_indexer);
             handoff_session_permits
                 .push(Arc::new(Semaphore::new(args.effective_handoff_capacity())));
         }
@@ -795,7 +819,12 @@ impl MockerExecutionContext {
             engine_configs,
             RequestOutputBuffering::FullResponse,
         )?;
-        Ok((engines, relay_publishers, handoff_session_permits))
+        Ok(StartedEngines {
+            engines,
+            relay_publishers,
+            session_indexers,
+            handoff_session_permits,
+        })
     }
 
     /// Start background tasks to publish metrics on change
@@ -916,17 +945,17 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             .as_ref()
             .and_then(|routing| routing.session_affinity.as_ref())
             .and_then(|stamp| {
-                let publisher = self
-                    ._relay_publishers
+                let indexer = self
+                    .session_indexers
                     .get()?
                     .get(dp_rank as usize)?
                     .as_ref()?;
-                publisher.begin_session_request(
+                Some(indexer.begin_session_request(
                     &stamp.session_id,
                     request.routing.as_ref().and_then(|r| r.dp_rank),
                     stamp.sequence,
                     stamp.writer_id,
-                )
+                ))
             });
 
         // A client can pick dp_rank with `x-dynamo-dp-rank` plus an explicit worker.
