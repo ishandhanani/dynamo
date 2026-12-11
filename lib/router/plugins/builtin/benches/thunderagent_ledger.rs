@@ -19,8 +19,9 @@
 //! The cases above build the classifier without a replica bus, so the ledger does not
 //! replicate. These attach one, as a router with replica sync on does. A replicating ledger
 //! queues a record for each program change, and a batcher task sends the records of one batch
-//! window as one frame. These cases time full frames, as under load: 128 turns queue the 256
-//! records of one frame. At a low rate a frame carries a turn's one or two records instead.
+//! window as one frame, or a frame as soon as it has 256. These cases time full frames, as
+//! under load: 128 turns queue the 256 records of one frame. At a low rate a frame carries a
+//! turn's one or two records instead.
 //!
 //! - `128_turns_synced`, `128_turns_with_paused_synced`: 128 of the same turns on a ledger
 //!   that replicates, and the batcher's work for them. Each turn also marks its program,

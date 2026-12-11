@@ -142,7 +142,7 @@ fn contract_classifier(context: RequestClassifierContext) -> Box<dyn RequestClas
         }
 
         // State that changes with every request is queued, and the updates of a short window
-        // travel as one frame.
+        // travel as one frame, or sooner once a frame is full.
         let policy: BatchPolicy = BatchPolicy::new(256, std::time::Duration::from_millis(1), 4_096);
         let batched = BatchedStateSyncHandle::<u64, Vec<u64>>::open(
             bus.as_ref(),

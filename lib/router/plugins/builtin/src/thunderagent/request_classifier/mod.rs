@@ -40,8 +40,9 @@ const MAX_RECORDS_PER_FRAME: usize = 256;
 
 /// How long a program record waits for others to share its frame. A frame costs both routers
 /// a chain of thread wakes, far more than the records in it, so the records of one window
-/// travel together and a router sends at most one frame per window whatever its request
-/// rate. The active-sequence sync under the same flag batches the same way.
+/// travel together: a frame leaves when its window ends, or sooner once
+/// `MAX_RECORDS_PER_FRAME` records have queued, as one pause pass over a full rank queues
+/// them. The active-sequence sync under the same flag batches the same way.
 const SYNC_BATCH_WINDOW: Duration = Duration::from_millis(1);
 
 /// The shortest queue of records waiting for a frame. One ledger event can change every
@@ -50,7 +51,8 @@ const MIN_SYNC_QUEUE: usize = 4_096;
 /// The longest that queue is allowed to be, whatever the program limit.
 const MAX_SYNC_QUEUE: usize = 1 << 20;
 
-/// Queues program records and sends those of one batch window as one frame.
+/// Queues program records and sends them a frame at a time: the records of one batch window,
+/// or `MAX_RECORDS_PER_FRAME` of them once that many have queued.
 type ProgramSync = BatchedStateSyncHandle<ProgramWireEvent, Vec<ProgramWireEvent>>;
 
 /// How long one capacity snapshot serves gate checks before it is rebuilt from the host's
@@ -123,7 +125,7 @@ struct Inner {
     capacity_provider: Arc<dyn WorkerCapacityProvider>,
     capacity_cache: Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>,
     recheck: OnceLock<DispatchRecheck>,
-    /// A frame is the program records of one batch window.
+    /// A frame is the program records of one batch window, up to `MAX_RECORDS_PER_FRAME`.
     sync: OnceLock<ProgramSync>,
     /// Gaps seen in the peers' frame sequences.
     sync_gaps: AtomicU64,
@@ -131,8 +133,8 @@ struct Inner {
 
 impl Inner {
     /// Queues the programs a ledger event changed for the peers. Nothing is encoded or sent
-    /// here: the handle's batcher sends the records of one window as one frame, so a peer
-    /// decodes, locks its ledger, and wakes its queue once per frame, not once per program.
+    /// here: the handle's batcher sends them a frame at a time, so a peer decodes, locks its
+    /// ledger, and wakes its queue once per frame, not once per program.
     fn flush_sync(&self, events: Vec<ProgramWireEvent>) {
         let Some(sync) = self.sync.get() else {
             return;
