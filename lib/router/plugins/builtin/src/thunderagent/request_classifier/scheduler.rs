@@ -1138,7 +1138,7 @@ impl State {
         &mut self,
         session_id: String,
         mut program: Program,
-        mark_dirty: bool,
+        announce: bool,
     ) -> Option<(WorkerWithDpRank, usize)> {
         let charge = program_charge(&self.config, &program);
         program.booked_charge = charge;
@@ -1147,7 +1147,7 @@ impl State {
         debug_assert!(!self.programs.contains_key(&session_id));
         self.marked_for_pause += usize::from(program.marked_for_pause);
         self.index(indexed, &session_id);
-        if mark_dirty {
+        if announce {
             self.mark_dirty(&session_id);
         }
         if paused {
@@ -1162,14 +1162,14 @@ impl State {
         self.remove_program_inner(session_id, true)
     }
 
-    fn remove_program_inner(&mut self, session_id: &str, mark_dirty: bool) -> Option<Program> {
+    fn remove_program_inner(&mut self, session_id: &str, announce: bool) -> Option<Program> {
         let mut program = self.programs.remove(session_id)?;
         self.marked_for_pause -= usize::from(program.marked_for_pause);
         let charge = program.booked_charge.take();
         self.subtract_charge(charge);
         self.unindex(indexed_worker(&program), session_id);
         self.paused_programs.remove(session_id);
-        if mark_dirty {
+        if announce {
             self.mark_dirty(session_id);
         }
         Some(program)
