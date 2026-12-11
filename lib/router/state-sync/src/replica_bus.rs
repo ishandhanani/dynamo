@@ -711,7 +711,12 @@ struct TopicBusState {
 ///
 /// An open returns before the topic's transport has started. The transport starts in the
 /// background and a failed start is retried, with backoff, until the topic is closed; frames
-/// published while there is no transport are dropped.
+/// queued when a start fails are dropped.
+///
+/// [`ReplicaBus::replica_id`] is this bus's incarnation id, minted at construction, before
+/// any topic has a transport. It is not the `source_id` peers see on this bus's frames: each
+/// topic has its own publisher, created when the topic starts, and a frame carries that
+/// publisher's id. Use it as a tie-breaker or a label, never to match a frame's source.
 pub struct EventPlaneTopicBus {
     replica_id: u64,
     endpoint: Endpoint,
