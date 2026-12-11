@@ -9,6 +9,13 @@
 //! changes nothing; [`State::dispatched`] commits the head the host took; lifecycle events
 //! settle the ledger. Every path that can release a held head reports `true` so the caller can
 //! wake the queue, and a path that cannot reports `false` so it does not.
+//!
+//! With replica sync on, a changed program is sent to the peer routers as a whole record
+//! under a last-writer-wins version, and a peer's record replaces the local program. A router
+//! announces what it alone decides: its own turns, and pausing, resuming, or evicting an idle
+//! program. It keeps to itself what every router reaches without being told (a regular
+//! retention expiry, a worker leaving) and a pause mark on a turn in flight on a peer, so a
+//! record never carries one router's stale copy of another router's turn.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -933,6 +940,17 @@ impl State {
         session_id: &str,
         update: impl FnOnce(&mut Program) -> R,
     ) -> Option<R> {
+        self.update_program_inner(session_id, true, update)
+    }
+
+    /// Changes a program and keeps the charges, indexes, and counts in step. `announce` sends
+    /// the result to the peer routers.
+    fn update_program_inner<R>(
+        &mut self,
+        session_id: &str,
+        announce: bool,
+        update: impl FnOnce(&mut Program) -> R,
+    ) -> Option<R> {
         let program = self.programs.get_mut(session_id)?;
         let before = program.booked_charge;
         let indexed_before = indexed_worker(program);
@@ -959,7 +977,7 @@ impl State {
         } else {
             self.paused_programs.remove(session_id);
         }
-        if self.sync_enabled {
+        if announce && self.sync_enabled {
             self.dirty_programs.insert(session_id.to_owned());
         }
         Some(result)
@@ -1201,7 +1219,11 @@ impl State {
             }
             if usage.get(&worker).copied().unwrap_or(0) > target {
                 for (_, session_id) in reasoning {
-                    self.update_program(&session_id, |program| {
+                    // The mark takes effect where the turn ends. On a peer's turn it only
+                    // keeps this router from picking the program again: that peer marks its
+                    // own turns from the same charges.
+                    let own_turn = self.in_flight.contains_key(&session_id);
+                    self.update_program_inner(&session_id, own_turn, |program| {
                         program.marked_for_pause = true;
                     });
                     changed = true;
@@ -1259,7 +1281,12 @@ impl State {
             .flat_map(|(_, sessions)| sessions.iter().cloned())
             .collect();
         for session_id in &removed {
-            self.set_assignment(session_id, None);
+            // Not announced: each router drops a rank when its own view loses the worker, and
+            // a router that has not discovered a new worker yet must not clear it for the
+            // routers that have.
+            self.update_program_inner(session_id, false, |program| {
+                program.assigned_worker = None;
+            });
         }
         !removed.is_empty()
     }
@@ -2109,6 +2136,40 @@ mod tests {
         state.check("c1", &caps, regular_deadline);
         assert!(!state.programs.contains_key("b"));
         assert!(state.drain_sync_events(regular_deadline).is_empty());
+    }
+
+    #[test]
+    fn changes_to_a_peers_turn_and_lost_workers_are_not_announced() {
+        let mut state = synced(ThunderAgentConfig {
+            pause_threshold: 0.9,
+            pause_target: 0.6,
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // A peer's turn takes most of rank 1, and a local turn pushes it past the threshold.
+        state.apply_remote_event(
+            live("p", 1, ProgramStatus::Reasoning, Some(worker(1)), 700),
+            now,
+        );
+        register(&mut state, "a1", "a", 100, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+
+        // Both turns are marked to pause when they end. Only this router's own turn is sent:
+        // a record for p would carry this router's copy of the peer's turn.
+        assert!(state.programs["p"].marked_for_pause);
+        assert!(state.programs["a"].marked_for_pause);
+        let announced = |events: Vec<ProgramWireEvent>| -> Vec<String> {
+            events.into_iter().map(|event| event.session_id).collect()
+        };
+        assert_eq!(announced(state.drain_sync_events(now)), ["a"]);
+
+        // The worker leaves this router's view. The peer's program loses the rank here, and
+        // the peers are told nothing beyond a's completion.
+        let without_worker = capacities(&[(2, 1_000)]);
+        complete(&mut state, "a1", worker(1), 100, &without_worker, now);
+        assert_eq!(state.programs["p"].assigned_worker, None);
+        assert_eq!(announced(state.drain_sync_events(now)), ["a"]);
     }
 
     #[test]
