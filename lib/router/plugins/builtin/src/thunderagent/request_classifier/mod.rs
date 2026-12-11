@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn state_sync_handle_replicates_programs_without_duplicate_map() {
+    async fn a_session_keeps_its_worker_and_history_across_routers() {
         use dynamo_kv_router::plugins::testing::InMemoryReplicaCluster;
 
         let cluster = InMemoryReplicaCluster::new();

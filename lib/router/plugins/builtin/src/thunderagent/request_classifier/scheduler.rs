@@ -2456,6 +2456,114 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_version_wins_and_equal_sequences_fall_to_the_writer_id() {
+        let mut state = synced(config());
+        let now = Instant::now();
+        let record = |sequence, writer_id, tokens| {
+            let mut event = live("p", sequence, ProgramStatus::Acting, None, tokens);
+            event.version.writer_id = writer_id;
+            event
+        };
+        state.apply_remote_event(record(5, 4, 100), now);
+
+        // An older record and the same version again change nothing.
+        assert!(!state.apply_remote_event(record(4, 9, 200), now));
+        assert!(!state.apply_remote_event(record(5, 4, 300), now));
+        assert_eq!(state.programs["p"].token_total, 100);
+
+        // Two writers at one sequence: the higher writer id wins, on every router alike.
+        state.apply_remote_event(record(5, 3, 400), now);
+        assert_eq!(state.programs["p"].token_total, 100);
+        state.apply_remote_event(record(5, 6, 500), now);
+        assert_eq!(state.programs["p"].token_total, 500);
+        assert_eq!(
+            state.programs["p"].version,
+            ProgramVersion {
+                sequence: 5,
+                writer_id: 6
+            }
+        );
+    }
+
+    #[test]
+    fn this_routers_next_record_outranks_every_record_it_applied() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // A peer whose sequence runs far ahead of this router's reports an idle session.
+        let ahead = state.next_sequence + 1_000_000;
+        state.apply_remote_event(
+            live("a", ahead, ProgramStatus::Acting, Some(worker(1)), 100),
+            now,
+        );
+
+        // The session's next turn runs here. Its record must replace the peer's everywhere,
+        // so its sequence starts past the one this router saw.
+        register(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        let events = state.drain_sync_events(now);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].version.sequence > ahead);
+        assert_eq!(state.programs["a"].step_count, 2);
+    }
+
+    #[test]
+    fn a_peers_record_during_a_local_turn_leaves_the_turn_with_this_router() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            ..config()
+        });
+        let caps = capacities(&[(1, 10_000)]);
+        let now = Instant::now();
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        let own = state.drain_sync_events(now).remove(0);
+
+        // A newer record for the session arrives while its turn is in flight here.
+        let crossing = live(
+            "a",
+            own.version.sequence + 1,
+            ProgramStatus::Reasoning,
+            Some(worker(1)),
+            200,
+        );
+        state.apply_remote_event(marked(crossing), now);
+
+        // The turn's live token count still drives the charge, and the program does not take
+        // the deadline of a turn in flight on a peer.
+        progress.update_context_tokens(900);
+        assert_eq!(current_token_total(&state.programs["a"]), 900);
+        assert_eq!(state.next_retention_expiry, None);
+        // The mark the record carried stays on the turn and is spent when it ends here.
+        assert!(state.programs["a"].marked_for_pause);
+        complete(&mut state, "a1", worker(1), 950, &caps, now);
+        assert!(!state.programs["a"].marked_for_pause);
+        assert_eq!(state.programs["a"].status, ProgramStatus::Acting);
+        assert_eq!(state.programs["a"].token_total, 950);
+    }
+
+    #[test]
+    fn a_queued_turn_continues_the_program_a_peer_reports() {
+        let mut state = synced(config());
+        let caps = capacities(&[(1, 1_000), (2, 1_000)]);
+        let now = Instant::now();
+        // This router has not heard of the session, so its turn would start a new program on
+        // the least used rank.
+        register(&mut state, "a2", "a", 200, now);
+        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+
+        // The peer that ran the earlier turn reports the session idle on rank 2. The queued
+        // turn is woken and follows it there, as the session's second step.
+        assert!(state.apply_remote_event(
+            live("a", 1, ProgramStatus::Acting, Some(worker(2)), 150),
+            now
+        ));
+        assert_eq!(state.check("a2", &caps, now), go(Some(worker(2))));
+        state.dispatched("a2", Some(worker(2)), &caps, now);
+        assert_eq!(state.programs["a"].step_count, 2);
+    }
+
+    #[test]
     fn output_token_growth_preserves_other_programs_and_pauses_on_completion() {
         let mut state = state(ThunderAgentConfig {
             pause_threshold: 0.6,
