@@ -231,28 +231,24 @@ impl Ends {
     }
 }
 
-impl Ends {
-    /// Publishes `frames` frames `gap` apart from the calling thread, which sleeps between
-    /// them, then waits until the peer has all of them.
-    fn send_paced(&self, frame: &Bytes, frames: usize, gap: Duration) {
-        let target = self.delivered.count.load(Ordering::Relaxed) + frames;
-        let started = Instant::now();
-        for sent in 0..frames {
-            self.publisher
-                .try_publish(frame.clone())
-                .expect("the outbound queue has room at this rate");
-            // Sleep to the next frame's time, so a late wake is made up.
-            let next = started + gap * (sent as u32 + 1);
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.delivered.count.load(Ordering::Relaxed) < target {
-            assert!(
-                Instant::now() < deadline,
-                "every published frame should be delivered"
-            );
-            std::thread::sleep(Duration::from_micros(200));
-        }
+/// Calls `send` `count` times, `gap` apart, from the calling thread, which sleeps between
+/// them, then waits until `delivered` has risen by `count`.
+fn send_paced(count: usize, gap: Duration, delivered: &AtomicUsize, mut send: impl FnMut()) {
+    let target = delivered.load(Ordering::Relaxed) + count;
+    let started = Instant::now();
+    for sent in 0..count {
+        send();
+        // Sleep to the next send's time, so a late wake is made up.
+        let next = started + gap * (sent as u32 + 1);
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while delivered.load(Ordering::Relaxed) < target {
+        assert!(
+            Instant::now() < deadline,
+            "everything sent should be delivered"
+        );
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -307,28 +303,6 @@ impl BatchedEnds {
             handle,
             delivered,
             _peer: peer,
-        }
-    }
-
-    /// Queues `records` records `gap` apart from the calling thread, which sleeps between
-    /// them, then waits until the peer has decoded all of them.
-    fn send_paced(&self, record: &str, records: usize, gap: Duration) {
-        let target = self.delivered.load(Ordering::Relaxed) + records;
-        let started = Instant::now();
-        for sent in 0..records {
-            self.handle
-                .try_enqueue(record.to_owned())
-                .expect("the handle's queue has room at this rate");
-            let next = started + gap * (sent as u32 + 1);
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.delivered.load(Ordering::Relaxed) < target {
-            assert!(
-                Instant::now() < deadline,
-                "every queued record should be delivered"
-            );
-            std::thread::sleep(Duration::from_micros(200));
         }
     }
 }
@@ -425,7 +399,13 @@ fn paced(c: &mut Criterion<ProcessCpuTime>) {
                 BenchmarkId::new(format!("paced_{rate}_records_per_s"), label),
                 |b| {
                     b.iter_custom(|runs| {
-                        transport_cpu(runs, || ends.send_paced(&frame, frames, gap))
+                        transport_cpu(runs, || {
+                            send_paced(frames, gap, &ends.delivered.count, || {
+                                ends.publisher
+                                    .try_publish(frame.clone())
+                                    .expect("the outbound queue has room at this rate");
+                            })
+                        })
                     })
                 },
             );
@@ -439,7 +419,14 @@ fn paced(c: &mut Criterion<ProcessCpuTime>) {
             BenchmarkId::new(format!("paced_{rate}_records_per_s"), "1ms_batched_handle"),
             |b| {
                 b.iter_custom(|runs| {
-                    transport_cpu(runs, || batched.send_paced(&record, records, gap))
+                    transport_cpu(runs, || {
+                        send_paced(records, gap, &batched.delivered, || {
+                            batched
+                                .handle
+                                .try_enqueue(record.clone())
+                                .expect("the handle's queue has room at this rate");
+                        })
+                    })
                 })
             },
         );
