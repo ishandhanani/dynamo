@@ -439,8 +439,7 @@ impl RequestScope {
                     priority,
                     allowed_worker_ids,
                     routing_constraints,
-                    session_affinity,
-                } keep { runtime_lora }
+                } keep { runtime_lora, session_affinity }
             );
         }
 
