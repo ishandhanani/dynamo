@@ -163,6 +163,7 @@ impl Inner {
             self.notify();
         }
     }
+
     /// The capacity snapshot for a caller that has already read the clock: `now` is that
     /// reading, so one call path reads it once, and never under the ledger lock.
     fn capacities(&self, now: Instant) -> Arc<WorkerCapacitySnapshot> {
