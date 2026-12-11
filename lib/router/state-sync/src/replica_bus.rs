@@ -4,7 +4,7 @@
 //! Event-plane [`ReplicaBus`] adapter backed by Dynamo's `EventPublisher` and
 //! `start_direct_zmq_fan_in` / `EventSubscriber`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -667,10 +667,9 @@ const TOPIC_START_RETRY_MIN: Duration = Duration::from_millis(100);
 const TOPIC_START_RETRY_MAX: Duration = Duration::from_secs(5);
 
 struct TopicBusState {
-    closed: AtomicBool,
-    /// The open topics. An entry belongs to the publisher its open returned, and only that
+    /// The open topics. A name belongs to the publisher its open returned, and only that
     /// publisher's close removes it.
-    topics: Mutex<HashMap<String, CancellationToken>>,
+    topics: Mutex<HashSet<String>>,
     /// Failed transport starts, over every topic.
     start_failures: AtomicU64,
 }
@@ -697,6 +696,8 @@ pub struct EventPlaneTopicBus {
 }
 
 impl EventPlaneTopicBus {
+    /// The bus stops when `cancel` is cancelled. It cancels only its own child of that token,
+    /// so shutting the bus down, or dropping it, leaves the caller's token alone.
     pub fn new(endpoint: Endpoint, rcvhwm: i32, cancel: CancellationToken) -> Result<Self> {
         ensure!(rcvhwm > 0, "rcvhwm must be positive, got {rcvhwm}");
         let runtime = tokio::runtime::Handle::try_current()
@@ -708,28 +709,18 @@ impl EventPlaneTopicBus {
             outbound_capacity: DEFAULT_CHANNEL_CAPACITY,
             inbound_capacity: DEFAULT_CHANNEL_CAPACITY,
             runtime,
-            cancel,
+            cancel: cancel.child_token(),
             state: Arc::new(TopicBusState {
-                closed: AtomicBool::new(false),
-                topics: Mutex::new(HashMap::new()),
+                topics: Mutex::new(HashSet::new()),
                 start_failures: AtomicU64::new(0),
             }),
         })
     }
 
     pub fn shutdown_now(&self) {
-        self.state.closed.store(true, Ordering::Release);
+        // Every topic's token is a child of this one.
         self.cancel.cancel();
-        let tokens: Vec<CancellationToken> = self
-            .state
-            .topics
-            .lock()
-            .drain()
-            .map(|(_, token)| token)
-            .collect();
-        for token in tokens {
-            token.cancel();
-        }
+        self.state.topics.lock().clear();
     }
 
     /// Opens `topic` and returns its publisher with the action that closes the topic. The
@@ -742,15 +733,14 @@ impl EventPlaneTopicBus {
         validate_topic_name(topic)?;
         let topic_cancel = {
             let mut topics = self.state.topics.lock();
-            if self.state.closed.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() {
                 return Err(ReplicaBusError::Closed);
             }
-            if topics.contains_key(topic) {
+            if topics.contains(topic) {
                 return Err(ReplicaBusError::DuplicateTopic(topic.to_string()));
             }
-            let token = self.cancel.child_token();
-            topics.insert(topic.to_string(), token.clone());
-            token
+            topics.insert(topic.to_string());
+            self.cancel.child_token()
         };
 
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(self.outbound_capacity);
@@ -1188,9 +1178,10 @@ mod tests {
                     .unwrap()
                     .endpoint("generate");
 
-                let bus_a = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
+                let (root_a, root_b) = (CancellationToken::new(), CancellationToken::new());
+                let bus_a = EventPlaneTopicBus::new(endpoint.clone(), 64, root_a.clone())
                     .expect("topic bus A");
-                let bus_b = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
+                let bus_b = EventPlaneTopicBus::new(endpoint.clone(), 64, root_b.clone())
                     .expect("topic bus B");
                 let bus_c = EventPlaneTopicBus::new(endpoint.clone(), 64, CancellationToken::new())
                     .expect("topic bus C");
@@ -1256,8 +1247,19 @@ mod tests {
                         .is_err()
                 );
 
+                // Shutting a bus down leaves the token it was given alone, and cancelling that
+                // token closes the bus.
                 bus_a.shutdown_now();
-                bus_b.shutdown_now();
+                assert!(!root_a.is_cancelled());
+                assert!(matches!(
+                    bus_a.open_channel("plugin.other.v1"),
+                    Err(ReplicaBusError::Closed)
+                ));
+                root_b.cancel();
+                assert!(matches!(
+                    bus_b.open_channel("plugin.other.v1"),
+                    Err(ReplicaBusError::Closed)
+                ));
                 bus_c.shutdown_now();
             },
         )
