@@ -31,7 +31,6 @@ use crate::snapshot_publisher::SnapshotPublisher;
 /// Live publisher handles owned by `Worker` for the lifetime of serving.
 /// They keep the underlying publishers alive; there is no task to join during cleanup.
 pub(crate) struct PublisherHandles {
-    #[allow(dead_code)]
     kv_publishers: Vec<Arc<KvEventPublisher>>,
     /// Stashed so the engine's `Arc<SnapshotPublisher>` reference stays
     /// valid for the worker's lifetime. Engines drop their copy when
