@@ -73,7 +73,7 @@ timers. Use ingress stickiness or authoritative storage when affinity must be st
 
 #### Session Affinity Recovery on Router Start
 
-A router that starts after its peers does not receive the bindings they already hold, so it recovers them from the workers. Each router stamps an affinity-routed request with the session ID and the version of the binding. The worker records the stamp in the local indexer of the rank that serves the request, and counts the session's idle time from the end of its last response stream. When a router starts, and before it serves requests, it asks every worker for the sessions that have been idle for less than its TTL, and binds each session to the worker that reports the newest version, with the TTL that remains.
+A router that starts after its peers does not receive the bindings they already hold, so it recovers them from the workers. Each router stamps an affinity-routed request with the session ID and the version of the binding. The worker records the stamp in the local indexer of the rank that serves the request, and counts the session's idle time from the end of its last response stream. When a router starts, and before it serves requests, it asks every worker for the sessions that have been idle for less than its TTL, and binds each session to the worker that reports the newest version, with the TTL that remains. The prefill hop of a disaggregated deployment recovers its own sessions the same way but in the background, each time its prefill worker set is activated, so that activation does not wait for the workers.
 
 Recovery is best effort and bounded:
 

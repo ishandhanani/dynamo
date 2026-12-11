@@ -24,8 +24,9 @@ const DIRECT_ZMQ_RCVHWM: i32 = 1_024;
 /// such worker costs, all of them at once.
 const WORKER_SESSION_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Bound on the whole boot recovery, which `ReplicaSyncRuntime::start` waits for: one
-/// round of unanswered queries plus a second for the workers queued behind them.
+/// Bound on the whole recovery: one round of unanswered queries plus a second for the
+/// workers queued behind them. A [`WorkerRecovery::BeforeServing`] start waits this long
+/// at most.
 const WORKER_SESSION_RECOVERY_DEADLINE: Duration = Duration::from_secs(3);
 
 /// How long the answer of a worker the client has not discovered yet is kept for.
@@ -34,15 +35,34 @@ const LATE_WORKER_GRACE: Duration = Duration::from_secs(5);
 /// Recovered bindings applied between yields to the executor.
 const RECOVERY_APPLY_CHUNK: usize = 4_096;
 
+/// When a starting session-affinity table takes over the bindings its workers recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerRecovery {
+    /// Before the table is handed out, for a table built before its host serves. A request
+    /// for a live session that arrived first would bind it to whatever worker selection
+    /// picked, with a newer version, and move the session on every peer.
+    BeforeServing,
+    /// In the background, for a table built while its hop is already refusing requests:
+    /// the prefill hop fails closed until its binding is built, and waiting would lengthen
+    /// that by up to the recovery deadline each time the prefill target changes.
+    WhileServing,
+}
+
 pub(super) struct ReplicaSyncRuntime {
     bus: EventPlaneSubjectBus,
     handle: SessionAffinityReplicaHandle,
-    /// Applies the snapshots of workers the client had not discovered when they answered.
-    late_recovery: Option<JoinHandle<()>>,
+    /// The recovery still running after `start` returned: all of it for
+    /// [`WorkerRecovery::WhileServing`], otherwise the snapshots of workers the client had
+    /// not discovered when they answered.
+    recovery: Option<JoinHandle<()>>,
 }
 
 impl ReplicaSyncRuntime {
-    pub(super) async fn start(client: Client, table: &SessionAffinity) -> Result<Self> {
+    pub(super) async fn start(
+        client: Client,
+        table: &SessionAffinity,
+        recovery: WorkerRecovery,
+    ) -> Result<Self> {
         let bus = EventPlaneSubjectBus::start_default(
             client.endpoint.clone(),
             SESSION_AFFINITY_SUBJECT,
@@ -70,20 +90,34 @@ impl ReplicaSyncRuntime {
         let mut runtime = Self {
             bus,
             handle,
-            late_recovery: None,
+            recovery: None,
         };
-        // After the bus is attached, so a binding a peer publishes meanwhile is applied, and
-        // before `start` returns, so no request is routed while the table is still empty: a
-        // request for a live session that arrived first would bind it to whatever worker
-        // selection picked, with a newer version, and move the session on every peer.
+        // The recovery starts after the bus is attached, so a binding a peer publishes
+        // meanwhile is applied.
         let mut discovered = DiscoveredWorkers::new(client.instance_source.as_ref().clone());
-        let undiscovered = recover_bindings_from_workers(&client, table, &mut discovered).await;
-        if !undiscovered.is_empty() {
-            runtime.late_recovery = Some(tokio::spawn(apply_when_discovered(
-                table.downgrade(),
-                discovered,
-                undiscovered,
-            )));
+        match recovery {
+            WorkerRecovery::BeforeServing => {
+                let undiscovered =
+                    recover_bindings_from_workers(&client, table, &mut discovered).await;
+                if !undiscovered.is_empty() {
+                    runtime.recovery = Some(tokio::spawn(apply_when_discovered(
+                        table.downgrade(),
+                        discovered,
+                        undiscovered,
+                    )));
+                }
+            }
+            WorkerRecovery::WhileServing => {
+                let table = table.clone();
+                runtime.recovery = Some(tokio::spawn(async move {
+                    let undiscovered =
+                        recover_bindings_from_workers(&client, &table, &mut discovered).await;
+                    // The wait for late workers must not keep the table alive.
+                    let weak = table.downgrade();
+                    drop(table);
+                    apply_when_discovered(weak, discovered, undiscovered).await;
+                }));
+            }
         }
         Ok(runtime)
     }
@@ -265,8 +299,8 @@ async fn apply_worker_sessions(
 
 impl Drop for ReplicaSyncRuntime {
     fn drop(&mut self) {
-        if let Some(late_recovery) = &self.late_recovery {
-            late_recovery.abort();
+        if let Some(recovery) = &self.recovery {
+            recovery.abort();
         }
         self.handle.shutdown_now();
         self.bus.shutdown_now();
@@ -323,15 +357,18 @@ mod tests {
         .unwrap();
         let shared = original.clone();
         let (first, second) = tokio::join!(
-            original.enable_replica_sync(client.clone()),
-            shared.enable_replica_sync(client.clone()),
+            original.enable_replica_sync(client.clone(), WorkerRecovery::BeforeServing),
+            shared.enable_replica_sync(client.clone(), WorkerRecovery::BeforeServing),
         );
         first.unwrap();
         second.unwrap();
         wait_for_registration_count(&drt, &query, 1).await;
 
         drop(original);
-        shared.enable_replica_sync(client.clone()).await.unwrap();
+        shared
+            .enable_replica_sync(client.clone(), WorkerRecovery::BeforeServing)
+            .await
+            .unwrap();
         wait_for_registration_count(&drt, &query, 1).await;
         drop(shared);
         wait_for_registration_count(&drt, &query, 0).await;
@@ -341,7 +378,10 @@ mod tests {
             crate::session_affinity::SessionAffinityMode::Hard,
         )
         .unwrap();
-        replacement.enable_replica_sync(client).await.unwrap();
+        replacement
+            .enable_replica_sync(client, WorkerRecovery::BeforeServing)
+            .await
+            .unwrap();
         wait_for_registration_count(&drt, &query, 1).await;
 
         drop(replacement);
@@ -399,8 +439,12 @@ mod tests {
             crate::session_affinity::SessionAffinityMode::Hard,
         )
         .unwrap();
-        coord_a.enable_replica_sync(client.clone()).await.unwrap();
-        coord_b.enable_replica_sync(client.clone()).await.unwrap();
+        for coordinator in [&coord_a, &coord_b] {
+            coordinator
+                .enable_replica_sync(client.clone(), WorkerRecovery::BeforeServing)
+                .await
+                .unwrap();
+        }
 
         let query = DiscoveryQuery::EventChannels(EventChannelQuery::endpoint_topic(
             endpoint.id(),
@@ -473,6 +517,8 @@ mod tests {
     struct RecordingWorker {
         worker_id: u64,
         indexer: Arc<LocalKvIndexer>,
+        /// When set, the worker answers only once the test adds a permit.
+        gate: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     #[async_trait]
@@ -487,6 +533,9 @@ mod tests {
             let WorkerKvQueryKind::SessionSnapshot { max_idle_ms } = request.kind else {
                 anyhow::bail!("only session snapshot queries are expected");
             };
+            if let Some(gate) = &self.gate {
+                gate.acquire().await?.forget();
+            }
             let reply = WorkerKvQueryReply(WorkerKvQueryResponse::SessionSnapshot {
                 worker_id: self.worker_id,
                 sessions: self
@@ -607,6 +656,7 @@ mod tests {
                     Ingress::for_engine(Arc::new(RecordingWorker {
                         worker_id: 99,
                         indexer: other_endpoint,
+                        gate: None,
                     }))
                     .unwrap(),
                 )
@@ -644,6 +694,11 @@ mod tests {
 
     impl RecordedSession {
         async fn new() -> Self {
+            Self::with_gate(None).await
+        }
+
+        /// As [`Self::new`], with a worker that answers only once `gate` has a permit.
+        async fn with_gate(gate: Option<Arc<tokio::sync::Semaphore>>) -> Self {
             let runtime = Runtime::from_current().unwrap();
             let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
                 .await
@@ -697,6 +752,7 @@ mod tests {
                     Ingress::for_engine(Arc::new(RecordingWorker {
                         worker_id,
                         indexer: indexer.clone(),
+                        gate,
                     }))
                     .unwrap(),
                 )
@@ -747,14 +803,14 @@ mod tests {
             .expect("worker instance should appear in client discovery");
         }
 
-        async fn boot(&self) -> AffinityCoordinator {
+        async fn boot(&self, recovery: WorkerRecovery) -> AffinityCoordinator {
             let booted = AffinityCoordinator::new(
                 RECOVERY_TTL,
                 crate::session_affinity::SessionAffinityMode::Hard,
             )
             .unwrap();
             booted
-                .enable_replica_sync(self.client.clone())
+                .enable_replica_sync(self.client.clone(), recovery)
                 .await
                 .unwrap();
             booted
@@ -781,7 +837,7 @@ mod tests {
         let recorded = RecordedSession::new().await;
         recorded.register_discovered_worker().await;
 
-        let booted = recorded.boot().await;
+        let booted = recorded.boot(WorkerRecovery::BeforeServing).await;
         // No waiting here: the recovery ran inside `enable_replica_sync`.
         let live = SessionAffinityId::new("live");
         assert_eq!(
@@ -802,11 +858,30 @@ mod tests {
     #[tokio::test]
     async fn bindings_of_a_worker_discovered_after_it_answered_are_applied() {
         let recorded = RecordedSession::new().await;
-        let booted = recorded.boot().await;
+        let booted = recorded.boot(WorkerRecovery::BeforeServing).await;
         let live = SessionAffinityId::new("live");
         assert_eq!(booted.query_target(&live, None).unwrap(), None);
 
         recorded.register_worker().await;
+        recorded.wait_for_recovered_binding(&booted).await;
+    }
+
+    /// The prefill hop builds its table while it refuses requests, so that table does not
+    /// wait for the workers: `enable_replica_sync` returns while a worker has yet to
+    /// answer, and the binding is applied when it does.
+    #[tokio::test]
+    async fn while_serving_recovery_does_not_hold_up_the_table() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let recorded = RecordedSession::with_gate(Some(gate.clone())).await;
+        recorded.register_discovered_worker().await;
+
+        let booted = recorded.boot(WorkerRecovery::WhileServing).await;
+        let live = SessionAffinityId::new("live");
+        assert_eq!(booted.query_target(&live, None).unwrap(), None);
+
+        // Only now may the worker answer. Had the start waited for it, the query would
+        // have timed out before this, and the binding would never arrive.
+        gate.add_permits(1);
         recorded.wait_for_recovered_binding(&booted).await;
     }
 

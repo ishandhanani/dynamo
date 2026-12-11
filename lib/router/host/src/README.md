@@ -75,8 +75,11 @@ What a KV request does in `RoutingHost::generate` (call order):
 The stamp in step 6 is written by `stamp_session_affinity`, once the dispatch has settled on its
 final worker. It is omitted when the dispatch leaves the session bound to another worker, and a
 stamp the request arrived with is cleared. The non-KV modes stamp the same way.
-`ReplicaSyncRuntime::start` reads the stamps back: before the host serves, it asks every worker
-for the sessions it recorded and applies them to the table (`session_affinity/replica_sync.rs`).
+`ReplicaSyncRuntime::start` reads the stamps back: it asks every worker for the sessions it
+recorded and applies them to the table (`session_affinity/replica_sync.rs`). The decode and
+aggregated table waits for that before the host serves (`WorkerRecovery::BeforeServing`). The
+prefill hop's table does it in the background (`WorkerRecovery::WhileServing`), because the hop
+fails closed until its binding is built.
 
 On the KV plane, a query-only request (`query_instance_id`) skips step 2, only looks up the session's target in
 step 3 without acquiring it, selects with `Query` admission in step 4 so nothing is booked, and

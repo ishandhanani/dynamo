@@ -23,7 +23,7 @@ use super::{
 use crate::{
     RoutingHost, SelectionPolicySource,
     role_routing::{self, DecodeRouting},
-    session_affinity::{SessionAffinityMode, create_affinity_coordinator},
+    session_affinity::{SessionAffinityMode, WorkerRecovery, create_affinity_coordinator},
     worker_set_target::WorkerSetTarget,
 };
 use dynamo_frontend_protocols::{
@@ -392,10 +392,13 @@ impl PrefillRouter {
                 })
                 .await?;
 
+            // Requests fail closed until this binding is built, so the table does not
+            // wait for the workers' recorded sessions.
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
                 routing.session_affinity_mode,
                 client.clone(),
+                WorkerRecovery::WhileServing,
             )
             .await?;
 
@@ -413,10 +416,13 @@ impl PrefillRouter {
                 &routing.kv_router_config.unwrap_or_default(),
                 &[dynamo_router_protocol::worker_type::WorkerType::Prefill],
             )?;
+            // Requests fail closed until this binding is built, so the table does not
+            // wait for the workers' recorded sessions.
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
                 routing.session_affinity_mode,
                 client.clone(),
+                WorkerRecovery::WhileServing,
             )
             .await?;
 
