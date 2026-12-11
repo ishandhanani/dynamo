@@ -349,31 +349,39 @@ impl State {
                 acting_age_ms,
             } => {
                 self.tombstones.remove(&event.session_id);
+                let version = event.version;
                 let local_turn = self.in_flight.contains_key(&event.session_id);
-                // Progress is this router's own view of a turn. It outlives the record only
-                // while that turn is in flight here: an idle program's kept reply signal
-                // belongs to an earlier turn, not to the one the peer is reporting.
-                let existing_progress = local_turn
-                    .then(|| self.programs.get(&event.session_id))
-                    .flatten()
-                    .and_then(|program| program.request_progress.clone());
-                let program = Program {
-                    status,
-                    lifecycle,
-                    assigned_worker,
-                    token_total,
-                    request_progress: existing_progress,
-                    booked_charge: None,
-                    step_count,
-                    marked_for_pause,
-                    acting_since: acting_age_ms
-                        .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now)),
-                    peer_turn_since: (status == ProgramStatus::Reasoning && !local_turn)
-                        .then_some(now),
-                    version: event.version,
+                let acting_since = acting_age_ms
+                    .map(|age| now.checked_sub(Duration::from_millis(age)).unwrap_or(now));
+                let peer_turn_since =
+                    (status == ProgramStatus::Reasoning && !local_turn).then_some(now);
+                let apply = |program: &mut Program| {
+                    program.status = status;
+                    program.lifecycle = lifecycle;
+                    program.assigned_worker = assigned_worker;
+                    program.token_total = token_total;
+                    program.step_count = step_count;
+                    program.marked_for_pause = marked_for_pause;
+                    program.acting_since = acting_since;
+                    program.peer_turn_since = peer_turn_since;
+                    program.version = version;
+                    // Progress is this router's own view of a turn. It outlives the record
+                    // only while that turn is in flight here: an idle program's kept reply
+                    // signal belongs to an earlier turn, not to the one the peer is reporting.
+                    if !local_turn {
+                        program.request_progress = None;
+                    }
                 };
-                self.remove_program_inner(&event.session_id, false);
-                self.insert_program_inner(event.session_id.clone(), program, false);
+                // A program this router already holds is changed where it stands, so its
+                // charge and its index entries move only when the record moves them.
+                if self
+                    .update_program_inner(&event.session_id, false, apply)
+                    .is_none()
+                {
+                    let mut program = Program::new(token_total);
+                    apply(&mut program);
+                    self.insert_program_inner(event.session_id.clone(), program, false);
+                }
                 self.schedule_retention_expiry(&event.session_id, now);
                 true
             }
@@ -972,10 +980,10 @@ impl State {
             self.unindex(indexed_before, session_id);
             self.index(indexed_after, session_id);
         }
-        if paused {
-            self.paused_programs.insert(session_id.to_owned());
-        } else {
+        if !paused {
             self.paused_programs.remove(session_id);
+        } else if !self.paused_programs.contains(session_id) {
+            self.paused_programs.insert(session_id.to_owned());
         }
         if announce && self.sync_enabled {
             self.dirty_programs.insert(session_id.to_owned());
@@ -1606,6 +1614,17 @@ mod tests {
         }
     }
 
+    /// `event` with its program marked to pause.
+    fn marked(mut event: ProgramWireEvent) -> ProgramWireEvent {
+        if let ProgramWireState::Live {
+            marked_for_pause, ..
+        } = &mut event.state
+        {
+            *marked_for_pause = true;
+        }
+        event
+    }
+
     #[test]
     fn new_program_goes_to_the_least_used_rank_and_is_charged_on_dispatch() {
         let mut state = state(config());
@@ -2170,6 +2189,42 @@ mod tests {
         complete(&mut state, "a1", worker(1), 100, &without_worker, now);
         assert_eq!(state.programs["p"].assigned_worker, None);
         assert_eq!(announced(state.drain_sync_events(now)), ["a"]);
+    }
+
+    #[test]
+    fn a_peers_record_changes_the_program_where_it_stands() {
+        let mut state = synced(config());
+        let now = Instant::now();
+        let reasoning = |sequence| {
+            live(
+                "p",
+                sequence,
+                ProgramStatus::Reasoning,
+                Some(worker(1)),
+                200,
+            )
+        };
+        state.apply_remote_event(reasoning(1), now);
+        assert_eq!(state.normal_usage[&worker(1)], 300);
+
+        // A record that leaves the charge alone leaves every rank's usage alone, so the room
+        // cached for held heads stays valid.
+        let usage_version = state.usage_version;
+        state.apply_remote_event(marked(reasoning(2)), now);
+        assert!(state.programs["p"].marked_for_pause);
+        assert_eq!(state.marked_for_pause, 1);
+        assert_eq!(state.usage_version, usage_version);
+
+        // A record that moves the program moves its charge, its index entry, and its mark.
+        state.apply_remote_event(
+            live("p", 3, ProgramStatus::Acting, Some(worker(2)), 300),
+            now,
+        );
+        assert_eq!(state.normal_usage.get(&worker(1)), None);
+        assert_eq!(state.normal_usage[&worker(2)], 400);
+        assert!(!state.active_by_worker.contains_key(&worker(1)));
+        assert!(state.active_by_worker[&worker(2)].contains("p"));
+        assert_eq!(state.marked_for_pause, 0);
     }
 
     #[test]
