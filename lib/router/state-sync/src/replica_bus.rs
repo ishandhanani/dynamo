@@ -697,13 +697,14 @@ fn validate_topic_name(topic: &str) -> Result<(), ReplicaBusError> {
 /// each failure up to the maximum.
 const TOPIC_START_RETRY_MIN: Duration = Duration::from_millis(100);
 const TOPIC_START_RETRY_MAX: Duration = Duration::from_secs(5);
+/// A topic that keeps failing to start warns on its first failure and then on every
+/// this-many: about once a minute at the longest wait.
+const TOPIC_START_WARN_EVERY: u32 = 12;
 
 struct TopicBusState {
     /// The open topics. A name belongs to the publisher its open returned, and only that
     /// publisher's close removes it.
     topics: Mutex<HashSet<String>>,
-    /// Failed transport starts, over every topic.
-    start_failures: AtomicU64,
     /// Transport starts a test still wants to fail.
     #[cfg(test)]
     injected_start_failures: AtomicU64,
@@ -772,7 +773,6 @@ impl EventPlaneTopicBus {
             cancel: cancel.child_token(),
             state: Arc::new(TopicBusState {
                 topics: Mutex::new(HashSet::new()),
-                start_failures: AtomicU64::new(0),
                 #[cfg(test)]
                 injected_start_failures: AtomicU64::new(0),
             }),
@@ -812,9 +812,11 @@ impl EventPlaneTopicBus {
         let inbound_capacity = self.inbound_capacity;
         let topic_arc: Arc<str> = Arc::from(topic);
         let task_cancel = topic_cancel.clone();
+        #[cfg(test)]
         let task_state = Arc::clone(&self.state);
         self.runtime.spawn(async move {
             let mut retry_delay = TOPIC_START_RETRY_MIN;
+            let mut failures = 0u32;
             let bus = loop {
                 let started = EventPlaneSubjectBus::start_with_config(
                     endpoint.clone(),
@@ -831,13 +833,24 @@ impl EventPlaneTopicBus {
                 #[cfg(test)]
                 let started = task_state.fail_if_injected(started);
                 let error = match started {
-                    Ok(bus) => break bus,
+                    Ok(bus) => {
+                        // The opener logged that it is attached before the first attempt, so
+                        // say when a topic that was failing does start.
+                        if failures > 0 {
+                            tracing::info!(
+                                topic = topic_arc.as_ref(),
+                                failures,
+                                "plugin event-plane topic bus started after failed attempts"
+                            );
+                        }
+                        break bus;
+                    }
                     Err(error) => error,
                 };
                 // The opener was already told the topic is open, so the start is tried again
                 // until the topic closes. The topic stays the opener's meanwhile.
-                let failures = task_state.start_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                if failures.is_power_of_two() {
+                failures = failures.saturating_add(1);
+                if failures == 1 || failures.is_multiple_of(TOPIC_START_WARN_EVERY) {
                     tracing::warn!(
                         %error,
                         topic = topic_arc.as_ref(),
