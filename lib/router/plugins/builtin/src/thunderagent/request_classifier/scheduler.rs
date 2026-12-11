@@ -251,8 +251,9 @@ pub(crate) struct State {
     /// refused without walking the ranks, so a gate wake costs O(held lanes), not O(held
     /// lanes x ranks).
     room_cache: Option<RoomCache>,
-    sync_enabled: bool,
-    writer_id: u64,
+    /// The id this router's versions carry. `None` when the ledger is not replicated, and
+    /// then no program is marked for the peers.
+    writer_id: Option<u64>,
     next_sequence: u64,
     dirty_programs: HashSet<String>,
     /// The version each ended session was removed at and when to forget it, so an older
@@ -294,8 +295,7 @@ impl State {
             capacity_snapshot_id: None,
             usage_version: 0,
             room_cache: None,
-            sync_enabled: replica_id.is_some(),
-            writer_id: replica_id.unwrap_or(0),
+            writer_id: replica_id,
             next_sequence: initial_sequence(),
             dirty_programs: HashSet::new(),
             tombstones: HashMap::new(),
@@ -303,13 +303,10 @@ impl State {
         }
     }
 
-    fn next_version(&mut self) -> ProgramVersion {
-        let sequence = self.next_sequence;
-        self.next_sequence = self.next_sequence.saturating_add(1);
-        ProgramVersion {
-            sequence,
-            writer_id: self.writer_id,
-        }
+    /// Stops marking programs for the peers: there is no handle to send them through.
+    pub(crate) fn stop_sync(&mut self) {
+        self.writer_id = None;
+        self.dirty_programs.clear();
     }
 
     /// Records that `session_id` ended at `version`. At the program limit the oldest
@@ -352,6 +349,9 @@ impl State {
 
     pub(crate) fn drain_sync_events(&mut self, now: Instant) -> Vec<ProgramWireEvent> {
         // Nothing is marked while sync is off.
+        let Some(writer_id) = self.writer_id else {
+            return Vec::new();
+        };
         if self.dirty_programs.is_empty() {
             return Vec::new();
         }
@@ -360,7 +360,11 @@ impl State {
         let mut dirty = std::mem::take(&mut self.dirty_programs);
         let mut events = Vec::with_capacity(dirty.len());
         for session_id in dirty.drain() {
-            let version = self.next_version();
+            let version = ProgramVersion {
+                sequence: self.next_sequence,
+                writer_id,
+            };
+            self.next_sequence = self.next_sequence.saturating_add(1);
             let state = match self.programs.get_mut(&session_id) {
                 Some(program) => {
                     program.version = version;
@@ -1074,7 +1078,7 @@ impl State {
     /// Queues `session_id`'s program, or its removal, for the peer routers. A program that
     /// changes several times before the drain is sent once, and its key is copied once.
     fn mark_dirty(&mut self, session_id: &str) {
-        if self.sync_enabled && !self.dirty_programs.contains(session_id) {
+        if self.writer_id.is_some() && !self.dirty_programs.contains(session_id) {
             self.dirty_programs.insert(session_id.to_owned());
         }
     }

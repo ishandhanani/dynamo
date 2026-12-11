@@ -274,6 +274,7 @@ impl ThunderAgentClassifier {
                         %error,
                         "failed to open ThunderAgent state-sync handle; continuing local-only"
                     );
+                    inner.state.lock().stop_sync();
                 }
             }
         }
@@ -384,7 +385,7 @@ mod tests {
         DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
     };
     use dynamo_kv_router::plugins::request_classifier::*;
-    use dynamo_kv_router::plugins::testing::{classify, classify_request};
+    use dynamo_kv_router::plugins::testing::{classify, classify_request, request_progress};
     use dynamo_state_sync_core::{
         InboundHandler, InboundItem, ReplicaBusError, ReplicaChannel, ReplicaEnvelope,
         ReplicaPublisher,
@@ -476,6 +477,19 @@ mod tests {
                 }
                 Ok(())
             })))
+        }
+    }
+
+    /// A bus that cannot open a topic.
+    struct ClosedBus;
+
+    impl ReplicaBus for ClosedBus {
+        fn replica_id(&self) -> u64 {
+            3
+        }
+
+        fn open_channel(&self, _topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
+            Err(ReplicaBusError::Closed)
         }
     }
 
@@ -691,6 +705,28 @@ mod tests {
                 target: Some(WorkerWithDpRank::new(1, 0))
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_ledger_whose_sync_handle_did_not_open_marks_nothing_for_peers() {
+        let snapshot = capacities(&[(1, 1_000)]);
+        let router = ThunderAgentClassifier::new_with_replica_bus(
+            config(),
+            Arc::new(move || Arc::clone(&snapshot)),
+            Some(Arc::new(ClosedBus)),
+        )
+        .unwrap();
+        assert!(router.inner.sync.get().is_none());
+
+        // With no handle to send through, a changed program is not queued for the peers.
+        let now = Instant::now();
+        let mut state = router.inner.state.lock();
+        let turn =
+            RequestRegistration::new("a1".into(), "a".into(), 200, request_progress(200), false);
+        state.register(turn, now).unwrap();
+        state.dispatched("a1", None, &capacities(&[(1, 1_000)]), now);
+        assert!(state.programs.contains_key("a"));
+        assert!(state.drain_sync_events(now).is_empty());
     }
 
     #[tokio::test]
