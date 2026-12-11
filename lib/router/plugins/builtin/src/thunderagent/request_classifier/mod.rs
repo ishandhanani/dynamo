@@ -12,6 +12,7 @@ mod scheduler;
 
 pub use capacity::{WorkerCapacityProvider, WorkerCapacitySnapshot};
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -110,6 +111,8 @@ struct Inner {
     recheck: OnceLock<DispatchRecheck>,
     /// A frame is the program records of one ledger event.
     sync: OnceLock<StateSyncHandle<Vec<ProgramWireEvent>>>,
+    /// Gaps seen in the peers' frame sequences.
+    sync_gaps: AtomicU64,
 }
 
 impl Inner {
@@ -141,12 +144,18 @@ impl Inner {
                 })
             }
             StateSyncEvent::SequenceGap { source_id, missing } => {
-                tracing::warn!(
-                    target: "thunderagent",
-                    source_id,
-                    missing,
-                    "ThunderAgent state-sync source skipped envelopes"
-                );
+                // Reported on the transport's reader task, once per gap: under sustained loss
+                // that is every frame, so it is logged at powers of two like the drops.
+                let gaps = self.sync_gaps.fetch_add(1, Ordering::Relaxed) + 1;
+                if gaps.is_power_of_two() {
+                    tracing::warn!(
+                        target: "thunderagent",
+                        source_id,
+                        missing,
+                        gaps,
+                        "ThunderAgent state-sync source skipped envelopes"
+                    );
+                }
                 false
             }
         };
@@ -246,6 +255,7 @@ impl ThunderAgentClassifier {
             capacity_cache: Mutex::new(None),
             recheck: OnceLock::new(),
             sync: OnceLock::new(),
+            sync_gaps: AtomicU64::new(0),
         });
         if let Some(bus) = replica_bus {
             let weak = Arc::downgrade(&inner);
@@ -367,7 +377,7 @@ impl DispatchGate for ThunderAgentGate {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use dynamo_kv_router::plugins::experimental::dispatch_gate::{
         DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
