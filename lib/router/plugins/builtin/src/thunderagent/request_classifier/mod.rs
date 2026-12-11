@@ -355,9 +355,13 @@ impl DispatchGate for ThunderAgentGate {
         let capacities = self.inner.capacities(now);
         // A check settles retention deadlines that have passed, and a short one is announced:
         // it is sent now, not with the next turn, which a held head may wait a long time for.
+        // Any other check leaves nothing to send and returns straight away.
         let (decision, sync_events) = {
             let mut state = self.inner.state.lock();
             let decision = state.check(request_id, &capacities, now);
+            if !state.has_sync_events() {
+                return decision;
+            }
             (decision, state.drain_sync_events(now))
         };
         self.inner.flush_sync(sync_events);

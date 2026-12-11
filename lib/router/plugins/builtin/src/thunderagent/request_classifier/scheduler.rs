@@ -354,6 +354,11 @@ impl State {
         }
     }
 
+    /// Whether a program change is waiting to be drained for the peers.
+    pub(crate) fn has_sync_events(&self) -> bool {
+        !self.dirty_programs.is_empty()
+    }
+
     pub(crate) fn drain_sync_events(&mut self, now: Instant) -> Vec<ProgramWireEvent> {
         // Nothing is marked while sync is off.
         let Some(writer_id) = self.writer_id else {
