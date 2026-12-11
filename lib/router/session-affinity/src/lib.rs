@@ -193,6 +193,9 @@ enum AffinityEntry {
     Initializing {
         revision: u64,
         notify: Arc<Notify>,
+        /// A replica update for this session was ignored while it initialized: a peer
+        /// bound it concurrently, with a version this initialization did not see.
+        replica_ignored: bool,
     },
     Bound {
         target: AffinityTarget,
@@ -305,8 +308,8 @@ impl Hold {
     /// session bound to a worker other than `dispatched`.
     ///
     /// The stamp and the published version differ only when a commit does not bind as
-    /// stamped: a joiner bound the initializing session first, or another request rebound
-    /// it first.
+    /// stamped: a joiner bound the initializing session first, a peer bound it while it
+    /// initialized, or another request rebound it first.
     pub fn stamp_version(&mut self, dispatched: AffinityTarget) -> Option<(&str, AffinityVersion)> {
         match self {
             Self::Bound { target, lease } => {
@@ -562,6 +565,7 @@ impl SessionAffinity {
                 entry.insert(AffinityEntry::Initializing {
                     revision,
                     notify: notify.clone(),
+                    replica_ignored: false,
                 });
                 Ok(AcquireStep::Held(Hold::Initialize(
                     AffinityInitialization {
@@ -600,6 +604,7 @@ impl SessionAffinity {
                     *entry.get_mut() = AffinityEntry::Initializing {
                         revision,
                         notify: notify.clone(),
+                        replica_ignored: false,
                     };
                     Ok(AcquireStep::Held(Hold::Initialize(
                         AffinityInitialization {
@@ -674,7 +679,10 @@ impl SessionAffinity {
         self.validate_session_id(session_id).ok()?;
         let key = SessionKey::new(session_id);
         let mut entry = self.inner.entries.get_mut(&key)?;
-        let AffinityEntry::Initializing { revision, notify } = entry.value() else {
+        let AffinityEntry::Initializing {
+            revision, notify, ..
+        } = entry.value()
+        else {
             return None;
         };
         let revision = *revision;
@@ -971,7 +979,12 @@ impl Inner {
                 ReplicaApplyOutcome::Inserted
             }
             Entry::Occupied(mut entry) => match entry.get_mut() {
-                AffinityEntry::Initializing { .. } => ReplicaApplyOutcome::IgnoredInitializing,
+                AffinityEntry::Initializing {
+                    replica_ignored, ..
+                } => {
+                    *replica_ignored = true;
+                    ReplicaApplyOutcome::IgnoredInitializing
+                }
                 AffinityEntry::Bound {
                     active_leases,
                     idle_deadline,
@@ -1084,7 +1097,12 @@ impl AffinityInitialization {
             self.active = false;
             return SessionAffinity { inner }.commit(hold, target);
         }
-        let AffinityEntry::Initializing { revision, .. } = entry.value() else {
+        let AffinityEntry::Initializing {
+            revision,
+            replica_ignored,
+            ..
+        } = entry.value()
+        else {
             return Err(AffinityError::InvalidArgument(
                 "session affinity initialization changed".to_string(),
             ));
@@ -1094,9 +1112,14 @@ impl AffinityInitialization {
                 "session affinity initialization changed".to_string(),
             ));
         }
-        let version = self
-            .reserved_version
-            .unwrap_or_else(|| inner.next_version());
+        // A peer that bound this session meanwhile holds a version above the reserved one.
+        // Take a later one, as every commit did before versions were reserved, so the peer
+        // adopts this binding now rather than this router adopting the peer's when the
+        // peer's request ends. The worker's record catches up on the session's next request.
+        let version = match self.reserved_version {
+            Some(reserved) if !*replica_ignored => reserved,
+            _ => inner.next_version(),
+        };
         *entry = AffinityEntry::Bound {
             target,
             revision: self.revision,
@@ -1990,6 +2013,37 @@ mod tests {
             }
             assert_eq!(booted.query_target("s", None).unwrap(), Some(b));
         }
+    }
+
+    /// Before versions were reserved, a commit always outranked a binding a peer made for
+    /// the same new session meanwhile. A reserved version must not lose that race.
+    #[test]
+    fn commit_outranks_a_replica_update_ignored_while_initializing() {
+        let table =
+            SessionAffinity::with_manual_clock(SessionAffinityConfig::new(TTL), Instant::now())
+                .expect("table");
+        let published = Arc::new(PublishedBindings::default());
+        assert!(table.enable_replication(1, published.clone()));
+        let (ours, theirs) = (
+            AffinityTarget::new(1, Some(0)),
+            AffinityTarget::new(2, Some(0)),
+        );
+
+        let mut hold = held(&table);
+        let (_, stamped) = hold.stamp_version(ours).expect("stamp");
+        let peer = AffinityVersion {
+            sequence: stamped.sequence + 5,
+            writer_id: 2,
+        };
+        assert_eq!(
+            table.apply_replica_update("s".to_string(), theirs, peer),
+            ReplicaApplyOutcome::IgnoredInitializing
+        );
+        let lease = table.commit(hold, ours).expect("commit");
+        let (target, version) = published.last();
+        assert_eq!(target, ours);
+        assert!(version > peer, "{version:?} must outrank {peer:?}");
+        drop(lease);
     }
 
     #[test]
