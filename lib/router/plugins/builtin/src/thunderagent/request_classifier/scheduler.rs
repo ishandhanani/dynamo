@@ -17,7 +17,7 @@
 //! retention expiry, a worker leaving) and a pause mark on a turn in flight on a peer, so a
 //! record never carries one router's stale copy of another router's turn.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
@@ -230,7 +230,12 @@ pub(crate) struct State {
     writer_id: u64,
     next_sequence: u64,
     dirty_programs: HashSet<String>,
+    /// The version each ended session was removed at and when to forget it, so an older
+    /// record that arrives late does not bring the session back.
     tombstones: HashMap<String, (ProgramVersion, Instant)>,
+    /// The tombstones in the order they were recorded. Retention is one constant, so that is
+    /// also the order they expire in: expiring pops a prefix instead of scanning the map.
+    tombstone_expiry: VecDeque<(Instant, String)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -269,6 +274,7 @@ impl State {
             next_sequence: initial_sequence(),
             dirty_programs: HashSet::new(),
             tombstones: HashMap::new(),
+            tombstone_expiry: VecDeque::new(),
         }
     }
 
@@ -281,13 +287,49 @@ impl State {
         }
     }
 
+    /// Records that `session_id` ended at `version`. At the program limit the oldest
+    /// tombstone makes way, so the map is bounded like the ledger it guards.
+    fn record_tombstone(&mut self, session_id: String, version: ProgramVersion, now: Instant) {
+        if self.tombstone_expiry.len() >= self.config.max_tracked_requests {
+            self.drop_oldest_tombstone();
+        }
+        let expires_at = now + self.config.session_retention();
+        self.tombstone_expiry
+            .push_back((expires_at, session_id.clone()));
+        self.tombstones.insert(session_id, (version, expires_at));
+    }
+
+    /// Forgets the tombstones whose retention has passed: the front of the queue.
+    fn expire_tombstones(&mut self, now: Instant) {
+        while self
+            .tombstone_expiry
+            .front()
+            .is_some_and(|(expires_at, _)| *expires_at <= now)
+        {
+            self.drop_oldest_tombstone();
+        }
+    }
+
+    fn drop_oldest_tombstone(&mut self) {
+        let Some((expires_at, session_id)) = self.tombstone_expiry.pop_front() else {
+            return;
+        };
+        // A session that ended again since has a later entry of its own, and one that came
+        // back has no tombstone.
+        if self
+            .tombstones
+            .get(&session_id)
+            .is_some_and(|(_, current)| *current <= expires_at)
+        {
+            self.tombstones.remove(&session_id);
+        }
+    }
+
     pub(crate) fn drain_sync_events(&mut self, now: Instant) -> Vec<ProgramWireEvent> {
         if !self.sync_enabled || self.dirty_programs.is_empty() {
             return Vec::new();
         }
-        let retention = self.config.session_retention();
-        self.tombstones
-            .retain(|_, (_, expires_at)| *expires_at > now);
+        self.expire_tombstones(now);
         let dirty: Vec<String> = self.dirty_programs.drain().collect();
         dirty
             .into_iter()
@@ -303,8 +345,7 @@ impl State {
                         state,
                     }
                 } else {
-                    self.tombstones
-                        .insert(session_id.clone(), (version, now + retention));
+                    self.record_tombstone(session_id.clone(), version, now);
                     ProgramWireEvent {
                         session_id,
                         version,
@@ -326,9 +367,7 @@ impl State {
             state,
         } = event;
         self.next_sequence = self.next_sequence.max(version.sequence.saturating_add(1));
-        let retention = self.config.session_retention();
-        self.tombstones
-            .retain(|_, (_, expires_at)| *expires_at > now);
+        self.expire_tombstones(now);
 
         let held = self
             .programs
@@ -404,8 +443,7 @@ impl State {
             || self.queued.contains_key(&session_id)
             || self.next_retention_expiry != next_expiry;
         if removed {
-            self.tombstones
-                .insert(session_id, (version, now + retention));
+            self.record_tombstone(session_id, version, now);
         }
         wake
     }
@@ -2318,6 +2356,46 @@ mod tests {
         // A tombstone frees the program's charge; one for an unknown session frees nothing.
         assert!(state.apply_remote_event(tombstone("p", 8), now));
         assert!(!state.apply_remote_event(tombstone("x", 9), now));
+    }
+
+    #[test]
+    fn tombstones_block_older_records_until_they_expire_and_stay_bounded() {
+        let mut state = synced(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            max_tracked_requests: 2,
+            ..config()
+        });
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let idle =
+            |session_id, sequence| live(session_id, sequence, ProgramStatus::Acting, None, 100);
+
+        // A session that ended does not come back on an older record that arrives late; a
+        // newer record starts it again and clears the tombstone.
+        state.apply_remote_event(tombstone("a", 5), now);
+        state.apply_remote_event(idle("a", 4), now);
+        assert!(!state.programs.contains_key("a"));
+        state.apply_remote_event(idle("a", 6), now);
+        assert!(state.programs.contains_key("a"));
+        assert!(state.tombstones.is_empty());
+
+        // It ends again 10 s later. The first tombstone's expiry does not take the second
+        // with it, and the second goes at its own.
+        state.apply_remote_event(tombstone("a", 7), after(10));
+        state.apply_remote_event(tombstone("b", 8), after(30));
+        assert!(state.tombstones.contains_key("a"));
+        state.apply_remote_event(tombstone("c", 9), after(40));
+        assert!(!state.tombstones.contains_key("a"));
+        state.apply_remote_event(idle("a", 1), after(40));
+        assert!(state.programs.contains_key("a"));
+
+        // At the limit the oldest tombstone makes way for a new one.
+        state.apply_remote_event(tombstone("d", 10), after(40));
+        state.apply_remote_event(tombstone("e", 11), after(40));
+        let mut kept: Vec<_> = state.tombstones.keys().cloned().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["d", "e"]);
+        assert_eq!(state.tombstone_expiry.len(), 2);
     }
 
     #[test]
