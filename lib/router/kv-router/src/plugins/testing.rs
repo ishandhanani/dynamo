@@ -82,7 +82,9 @@ use dynamo_scheduler::host::{
 };
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::{BusyThresholds, WorkerLoadProjection};
-#[cfg(any(test, feature = "testing"))]
+// Only the `testing` feature turns on the core crate's fixture; this crate's own test build
+// does not.
+#[cfg(feature = "testing")]
 pub use dynamo_state_sync_core::InMemoryReplicaCluster;
 use dynamo_worker_selection::{
     SelectionConfig, WorkerInputRows, WorkerSelectionPolicy, WorkerSelectionPolicyContext,
