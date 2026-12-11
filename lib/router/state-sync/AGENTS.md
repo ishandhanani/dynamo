@@ -18,9 +18,10 @@ PR numbers point to worked examples; open one only when you need to see how a ru
 - **Reacting to a discovery change.** Do work for the workers that changed, not for all of them. Work over the whole fleet on each change is quadratic at startup (#16568).
 - **Publishing per-request events to peer routers.** Enqueue synchronously into the bounded queue in `src/sequence.rs`; don't spawn a task per event. Exclude your own publisher where the events are received (`excluded_publisher_id`): the `router_id` check at apply still pays to receive and decode each one (#11920, #11992, #17114).
 
-## Test
+## Test and bench
 
 ```bash
 cargo test -p dynamo-state-sync
 cargo clippy --locked --no-deps -p dynamo-state-sync --all-targets --features ckf-diagnostics -- -D warnings
+cargo bench -p dynamo-state-sync --bench topic_bus   # a plugin frame, publish to delivery, over direct ZMQ: wall and CPU time
 ```
