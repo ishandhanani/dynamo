@@ -3892,7 +3892,6 @@ dependencies = [
  "dynamo-kv-router",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
- "dynamo-state-sync-core",
  "dynamo-worker-selection",
  "fastrand",
  "libc",

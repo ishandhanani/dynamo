@@ -56,12 +56,17 @@
 //! Without a case, [`classify_request`] builds a request and [`classify`] runs the classifier
 //! on it with no worker rows. [`request_progress`] builds a progress reading. For the
 //! experimental dispatch gate, [`SelectionCase::dispatch_head`] builds the queue head a gate
-//! is shown.
+//! is shown. For a classifier that shares state through the experimental replica state sync,
+//! [`InlineReplicaBus`] stands in for the host's bus: it keeps the frames the classifier
+//! publishes, and a test hands them to a peer's bus.
 //!
 //! This module follows the stability of the plugin API ([`super`]), except
-//! [`SelectionCase::dispatch_head`], which follows the experimental dispatch gate.
+//! [`SelectionCase::dispatch_head`], which follows the experimental dispatch gate, and
+//! [`InlineReplicaBus`] and [`ReplicaFrames`], which follow the experimental replica state
+//! sync.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub use dynamo_admission::RequestProgressUpdater;
 use dynamo_admission::host::ClassifyRequestHostExt;
@@ -86,10 +91,15 @@ use dynamo_slot_tracker::{BusyThresholds, WorkerLoadProjection};
 // does not.
 #[cfg(feature = "testing")]
 pub use dynamo_state_sync_core::InMemoryReplicaCluster;
+use dynamo_state_sync_core::{
+    Bytes, InboundHandler, InboundItem, ReplicaBus, ReplicaBusError, ReplicaChannel,
+    ReplicaEnvelope, ReplicaPublisher,
+};
 use dynamo_worker_selection::{
     SelectionConfig, WorkerInputRows, WorkerSelectionPolicy, WorkerSelectionPolicyContext,
     WorkerSelectionPolicyError,
 };
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 use crate::plugins::RouterPluginRegistry;
@@ -513,6 +523,113 @@ pub fn classify<C: RequestClassifier + ?Sized>(
     request: ClassifyRequest,
 ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
     WorkerInputRows::empty().read(|workers| classifier.classify(request, workers))
+}
+
+/// One router's end of a replica bus, for the tests and benches of a plugin that shares
+/// state.
+///
+/// It keeps the frames the plugin publishes instead of sending them, and hands the frames it
+/// is given to the plugin's handler on the calling thread, the way the host's event-plane bus
+/// hands them over on its reader task. Two plugins replicate when the test moves the frames:
+/// `peer_bus.deliver(bus.take_frames())`.
+///
+/// It serves the inline open only, which is the one `StateSyncHandle::open` takes when a bus
+/// offers it; `InMemoryReplicaCluster` covers the channel path. It holds one topic: a second
+/// inline open, on any topic, fails with `DuplicateTopic`.
+///
+/// This follows the experimental replica state sync, and can change with it in any release.
+pub struct InlineReplicaBus {
+    replica_id: u64,
+    inbound: Mutex<Option<InboundHandler>>,
+    published: Arc<Mutex<Vec<Bytes>>>,
+}
+
+/// The frames a plugin published on an [`InlineReplicaBus`], in order.
+pub struct ReplicaFrames {
+    source_id: u64,
+    frames: Vec<Bytes>,
+}
+
+impl ReplicaFrames {
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Each frame's bytes as published.
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.frames.iter().map(|frame| frame.as_ref())
+    }
+}
+
+impl InlineReplicaBus {
+    pub fn new(replica_id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            replica_id,
+            inbound: Mutex::new(None),
+            published: Arc::default(),
+        })
+    }
+
+    /// The frames the plugin has published since the last call.
+    pub fn take_frames(&self) -> ReplicaFrames {
+        ReplicaFrames {
+            source_id: self.replica_id,
+            frames: std::mem::take(&mut *self.published.lock()),
+        }
+    }
+
+    /// Hands a peer's `frames` to the plugin that opened a topic on this bus.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no plugin has opened a topic.
+    pub fn deliver(&self, frames: ReplicaFrames) {
+        let handler = self
+            .inbound
+            .lock()
+            .clone()
+            .expect("a plugin has opened a topic on this bus");
+        for payload in frames.frames {
+            handler(InboundItem::Message(ReplicaEnvelope {
+                source_id: frames.source_id,
+                payload,
+            }));
+        }
+    }
+}
+
+impl ReplicaBus for InlineReplicaBus {
+    fn replica_id(&self) -> u64 {
+        self.replica_id
+    }
+
+    fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
+        Err(ReplicaBusError::UnsupportedTopic(topic.to_owned()))
+    }
+
+    fn open_inline(
+        &self,
+        topic: &str,
+        on_item: InboundHandler,
+    ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
+        let mut inbound = self.inbound.lock();
+        if inbound.is_some() {
+            return Err(ReplicaBusError::DuplicateTopic(topic.to_owned()));
+        }
+        *inbound = Some(on_item);
+        let published = Arc::clone(&self.published);
+        Ok(Some(ReplicaPublisher::new(
+            self.replica_id,
+            move |payload| {
+                published.lock().push(payload);
+                Ok(())
+            },
+        )))
+    }
 }
 
 #[cfg(test)]

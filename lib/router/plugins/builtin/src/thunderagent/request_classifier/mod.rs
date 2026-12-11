@@ -397,11 +397,7 @@ mod tests {
     };
     use dynamo_kv_router::plugins::request_classifier::*;
     use dynamo_kv_router::plugins::testing::{
-        classify, classify_request, request_progress, request_progress_pair,
-    };
-    use dynamo_state_sync_core::{
-        InboundHandler, InboundItem, ReplicaBusError, ReplicaChannel, ReplicaEnvelope,
-        ReplicaPublisher,
+        InlineReplicaBus, classify, classify_request, request_progress, request_progress_pair,
     };
 
     use super::scheduler::ProgramLifecycle;
@@ -434,82 +430,23 @@ mod tests {
         ThunderAgentClassifier::new(config(), Arc::new(move || Arc::clone(&snapshot))).unwrap()
     }
 
-    /// One end of two buses joined back to back. A frame this end publishes is handed
-    /// straight to the other end's inline handler on the publishing thread, the way the
-    /// event-plane bus hands frames over on its reader task.
-    struct LoopbackBus {
-        replica_id: u64,
-        inbound: Arc<Mutex<Option<InboundHandler>>>,
-        peer_inbound: Arc<Mutex<Option<InboundHandler>>>,
-        frames: Arc<AtomicUsize>,
+    /// Two routers' buses, joined when a test calls [`replicate`].
+    fn bus_pair() -> (Arc<InlineReplicaBus>, Arc<InlineReplicaBus>) {
+        (InlineReplicaBus::new(1), InlineReplicaBus::new(2))
     }
 
-    impl LoopbackBus {
-        fn pair() -> (Arc<Self>, Arc<Self>) {
-            let (first, second) = (Arc::default(), Arc::default());
-            let end = |replica_id, inbound: &Arc<_>, peer_inbound: &Arc<_>| {
-                Arc::new(Self {
-                    replica_id,
-                    inbound: Arc::clone(inbound),
-                    peer_inbound: Arc::clone(peer_inbound),
-                    frames: Arc::default(),
-                })
-            };
-            (end(1, &first, &second), end(2, &second, &first))
-        }
-
-        /// How many frames this end has published.
-        fn frames(&self) -> usize {
-            self.frames.load(Ordering::Relaxed)
-        }
-    }
-
-    impl ReplicaBus for LoopbackBus {
-        fn replica_id(&self) -> u64 {
-            self.replica_id
-        }
-
-        fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
-            Err(ReplicaBusError::UnsupportedTopic(topic.to_owned()))
-        }
-
-        fn open_inline(
-            &self,
-            _topic: &str,
-            on_item: InboundHandler,
-        ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
-            *self.inbound.lock() = Some(on_item);
-            let peer_inbound = Arc::clone(&self.peer_inbound);
-            let frames = Arc::clone(&self.frames);
-            let source_id = self.replica_id;
-            Ok(Some(ReplicaPublisher::new(source_id, move |payload| {
-                frames.fetch_add(1, Ordering::Relaxed);
-                let handler = peer_inbound.lock().clone();
-                if let Some(handler) = handler {
-                    handler(InboundItem::Message(ReplicaEnvelope { source_id, payload }));
-                }
-                Ok(())
-            })))
-        }
-    }
-
-    /// A bus that cannot open a topic.
-    struct ClosedBus;
-
-    impl ReplicaBus for ClosedBus {
-        fn replica_id(&self) -> u64 {
-            3
-        }
-
-        fn open_channel(&self, _topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
-            Err(ReplicaBusError::Closed)
-        }
+    /// Hands the frames `from` has published to the classifier on `to`; returns how many.
+    fn replicate(from: &InlineReplicaBus, to: &InlineReplicaBus) -> usize {
+        let frames = from.take_frames();
+        let count = frames.len();
+        to.deliver(frames);
+        count
     }
 
     fn synced_classifier(
         config: ThunderAgentConfig,
         values: &[(u64, usize)],
-        bus: Arc<LoopbackBus>,
+        bus: Arc<InlineReplicaBus>,
     ) -> ThunderAgentClassifier {
         let snapshot = capacities(values);
         ThunderAgentClassifier::new_with_replica_bus(
@@ -722,13 +659,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_ledger_whose_sync_handle_did_not_open_marks_nothing_for_peers() {
-        let snapshot = capacities(&[(1, 1_000)]);
-        let router = ThunderAgentClassifier::new_with_replica_bus(
-            config(),
-            Arc::new(move || Arc::clone(&snapshot)),
-            Some(Arc::new(ClosedBus)),
-        )
-        .unwrap();
+        // The bus already has this topic open for another classifier, so the open fails.
+        let bus = InlineReplicaBus::new(1);
+        let _first = synced_classifier(config(), &[(1, 1_000)], Arc::clone(&bus));
+        let router = synced_classifier(config(), &[(1, 1_000)], bus);
         assert!(router.inner.sync.get().is_none());
 
         // With no handle to send through, a changed program is not queued for the peers.
@@ -744,14 +678,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_short_retention_expiry_found_by_a_check_reaches_the_peer_at_once() {
-        let (bus_a, bus_b) = LoopbackBus::pair();
+        let (bus_a, bus_b) = bus_pair();
         let config = ThunderAgentConfig {
             session_retention_seconds: 30.0,
             non_tool_retention_seconds: Some(5.0),
             ..config()
         };
-        let mut router_a = synced_classifier(config.clone(), &[(1, 1_000)], bus_a);
-        let router_b = synced_classifier(config, &[(1, 1_000)], bus_b);
+        let mut router_a = synced_classifier(config.clone(), &[(1, 1_000)], Arc::clone(&bus_a));
+        let router_b = synced_classifier(config, &[(1, 1_000)], Arc::clone(&bus_b));
         let gate_a = router_a.dispatch_gate().unwrap();
         let session_a = SessionContext::new("a".into(), None, None, None);
         let session_b = SessionContext::new("b".into(), None, None, None);
@@ -770,27 +704,52 @@ mod tests {
         gate_a.dispatched(&head("a1", &session_a, 200), Some(worker));
         complete_turn(&mut router_a, "a1", worker, 200).await;
         reply.record_single_choice_stop();
+        replicate(&bus_a, &bus_b);
         assert!(router_b.inner.state.lock().programs.contains_key("a"));
 
         // At the short deadline, all that happens on router A is a gate check of a waiting
-        // head. That check ends the program, and router B hears of it without another turn.
+        // head. That check ends the program and sends its end, with no other turn to carry it.
         assert!(classify(&mut router_a, session_request("b1", "b", 100)).is_ok());
         tokio::time::advance(Duration::from_secs(5)).await;
         gate_a.check(&head("b1", &session_b, 100));
         assert!(!router_a.inner.state.lock().programs.contains_key("a"));
+        assert_eq!(replicate(&bus_a, &bus_b), 1);
         assert!(!router_b.inner.state.lock().programs.contains_key("a"));
     }
 
     #[tokio::test]
+    async fn a_turns_frames_fit_the_first_encode_buffer() {
+        // The values at their widest: 64-bit ids, a UUID session id, a six-figure context.
+        let bus = InlineReplicaBus::new(u64::MAX);
+        let mut router = synced_classifier(config(), &[(u64::MAX, 1_000_000)], Arc::clone(&bus));
+        let session = SessionContext::new(
+            "0195c2e4-7b1a-7c3e-9f20-5d8a1b2c3d4e".into(),
+            None,
+            None,
+            None,
+        );
+        let worker = dispatch_turn(&mut router, "r1", &session, 120_000).await;
+        complete_turn(&mut router, "r1", worker, 120_000).await;
+
+        // A turn is two frames, and the handle starts each encode with 128 bytes: a longer
+        // frame grows the buffer on the way.
+        let frames = bus.take_frames();
+        assert_eq!(frames.len(), 2);
+        for frame in frames.iter() {
+            assert!(frame.len() <= 128, "frame is {} bytes", frame.len());
+        }
+    }
+
+    #[tokio::test]
     async fn one_ledger_event_reaches_the_peer_as_one_frame() {
-        let (bus_a, bus_b) = LoopbackBus::pair();
+        let (bus_a, bus_b) = bus_pair();
         let config = ThunderAgentConfig {
             pause_threshold: 0.9,
             pause_target: 0.6,
             ..config()
         };
         let mut router_a = synced_classifier(config.clone(), &[(1, 1_000)], Arc::clone(&bus_a));
-        let router_b = synced_classifier(config, &[(1, 1_000)], bus_b);
+        let router_b = synced_classifier(config, &[(1, 1_000)], Arc::clone(&bus_b));
         let session_a = SessionContext::new("a".into(), None, None, None);
         let session_b = SessionContext::new("b".into(), None, None, None);
 
@@ -798,12 +757,12 @@ mod tests {
         let worker = dispatch_turn(&mut router_a, "a1", &session_a, 400).await;
         complete_turn(&mut router_a, "a1", worker, 400).await;
         let worker = dispatch_turn(&mut router_a, "b1", &session_b, 300).await;
+        replicate(&bus_a, &bus_b);
 
         // b ends at 500 tokens, which takes the rank past its pause threshold and pauses a:
         // two programs change in one ledger event, and the peer gets both in one frame.
-        let before = bus_a.frames();
         complete_turn(&mut router_a, "b1", worker, 500).await;
-        assert_eq!(bus_a.frames() - before, 1);
+        assert_eq!(replicate(&bus_a, &bus_b), 1);
         let state_b = router_b.inner.state.lock();
         assert_eq!(state_b.programs["a"].lifecycle, ProgramLifecycle::Paused);
         assert_eq!(state_b.programs["b"].lifecycle, ProgramLifecycle::Active);

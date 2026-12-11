@@ -40,15 +40,9 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead,
 };
-use dynamo_kv_router::plugins::experimental::state_sync::ReplicaBus;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::request_classifier::*;
-use dynamo_kv_router::plugins::testing::classify_request;
-use dynamo_state_sync_core::{
-    Bytes, InboundHandler, InboundItem, ReplicaBusError, ReplicaChannel, ReplicaEnvelope,
-    ReplicaPublisher,
-};
-use parking_lot::Mutex;
+use dynamo_kv_router::plugins::testing::{InlineReplicaBus, ReplicaFrames, classify_request};
 
 const BLOCK_SIZE: u32 = 64;
 const ISL: usize = 1_000;
@@ -68,70 +62,6 @@ fn ending_session(index: usize) -> SessionContext {
     SessionContext::new(format!("session-{index}"), None, Some(true), None)
 }
 
-/// A replica bus that keeps the frames a classifier publishes, so the bench can hand them to
-/// a peer's inline handler the way the event-plane bus does on its reader task.
-struct BenchBus {
-    replica_id: u64,
-    inbound: Mutex<Option<InboundHandler>>,
-    published: Arc<Mutex<Vec<Bytes>>>,
-}
-
-impl BenchBus {
-    fn new(replica_id: u64) -> Arc<Self> {
-        Arc::new(Self {
-            replica_id,
-            inbound: Mutex::new(None),
-            published: Arc::default(),
-        })
-    }
-
-    /// The frames published since the last call.
-    fn take(&self) -> Vec<Bytes> {
-        std::mem::take(&mut *self.published.lock())
-    }
-
-    /// Hands `frames` from a peer to this bus's classifier.
-    fn deliver(&self, frames: Vec<Bytes>) {
-        let handler = self
-            .inbound
-            .lock()
-            .clone()
-            .expect("a classifier is attached");
-        for payload in frames {
-            handler(InboundItem::Message(ReplicaEnvelope {
-                source_id: 0,
-                payload,
-            }));
-        }
-    }
-}
-
-impl ReplicaBus for BenchBus {
-    fn replica_id(&self) -> u64 {
-        self.replica_id
-    }
-
-    fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
-        Err(ReplicaBusError::UnsupportedTopic(topic.to_owned()))
-    }
-
-    fn open_inline(
-        &self,
-        _topic: &str,
-        on_item: InboundHandler,
-    ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
-        *self.inbound.lock() = Some(on_item);
-        let published = Arc::clone(&self.published);
-        Ok(Some(ReplicaPublisher::new(
-            self.replica_id,
-            move |payload| {
-                published.lock().push(payload);
-                Ok(())
-            },
-        )))
-    }
-}
-
 /// How the ranks are filled relative to the pause threshold.
 #[derive(Clone, Copy)]
 enum Fill {
@@ -146,7 +76,7 @@ fn classifier(
     programs: usize,
     workers: u64,
     fill: Fill,
-    bus: Option<Arc<BenchBus>>,
+    bus: Option<Arc<InlineReplicaBus>>,
 ) -> Box<dyn RequestClassifier> {
     let policy = tempfile::NamedTempFile::new().unwrap();
     let thresholds = match fill {
@@ -291,8 +221,9 @@ struct Ledger {
     runtime: tokio::runtime::Runtime,
     workers: u64,
     next_request: usize,
-    /// The replica bus of a ledger that replicates.
-    bus: Option<Arc<BenchBus>>,
+    /// The replica bus of a ledger that replicates: it keeps the frames the ledger
+    /// publishes, for the bench to hand to a peer.
+    bus: Option<Arc<InlineReplicaBus>>,
 }
 
 impl Ledger {
@@ -304,13 +235,18 @@ impl Ledger {
 
     /// The same ledger with a replica bus attached, as with router replica sync on.
     fn synced(programs: usize, workers: u64, fill: Fill) -> Self {
-        let mut ledger = Self::empty(programs, workers, fill, Some(BenchBus::new(1)));
+        let mut ledger = Self::empty(programs, workers, fill, Some(InlineReplicaBus::new(1)));
         ledger.fill(programs, fill);
         ledger
     }
 
     /// A ledger sized for `programs` that holds none yet.
-    fn empty(programs: usize, workers: u64, fill: Fill, bus: Option<Arc<BenchBus>>) -> Self {
+    fn empty(
+        programs: usize,
+        workers: u64,
+        fill: Fill,
+        bus: Option<Arc<InlineReplicaBus>>,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -359,12 +295,12 @@ impl Ledger {
     }
 
     /// The frames this ledger published since the last call.
-    fn take_frames(&self) -> Vec<Bytes> {
-        self.bus.as_ref().expect("a synced ledger").take()
+    fn take_frames(&self) -> ReplicaFrames {
+        self.bus.as_ref().expect("a synced ledger").take_frames()
     }
 
     /// Applies a peer's frames to this ledger.
-    fn apply_frames(&self, frames: Vec<Bytes>) {
+    fn apply_frames(&self, frames: ReplicaFrames) {
         self.bus.as_ref().expect("a synced ledger").deliver(frames);
     }
 
@@ -416,7 +352,12 @@ impl Pair {
     /// Both hold `programs` programs, and `peer` the tombstones of `ended` more sessions.
     fn new(programs: usize, workers: u64, ended: usize) -> Self {
         let mut local = Ledger::synced(programs, workers, Fill::Exact);
-        let mut peer = Ledger::empty(programs, workers, Fill::Exact, Some(BenchBus::new(2)));
+        let mut peer = Ledger::empty(
+            programs,
+            workers,
+            Fill::Exact,
+            Some(InlineReplicaBus::new(2)),
+        );
         peer.apply_frames(local.take_frames());
         peer.hold_new_sessions(programs, Fill::Exact);
         // A session that runs one turn and then its last leaves a tombstone on both.
@@ -540,7 +481,7 @@ fn bench(c: &mut Criterion) {
                 b.iter_batched(
                     || {
                         // The bus keeps what the turn publishes; drop the last turn's frames.
-                        bus.take();
+                        bus.take_frames();
                         cursor = (cursor + 1) % programs;
                         cursor
                     },

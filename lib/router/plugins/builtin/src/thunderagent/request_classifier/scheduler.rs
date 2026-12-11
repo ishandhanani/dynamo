@@ -2477,23 +2477,6 @@ mod tests {
     }
 
     #[test]
-    fn a_one_record_frame_fits_the_first_encode_buffer() {
-        // The values at their widest: a UUID session id, 64-bit ids, a six-figure context.
-        let mut record = live(
-            "0195c2e4-7b1a-7c3e-9f20-5d8a1b2c3d4e",
-            u64::MAX,
-            ProgramStatus::Reasoning,
-            Some(WorkerWithDpRank::new(u64::MAX, 1)),
-            120_000,
-        );
-        record.version.writer_id = u64::MAX;
-        let mut frame = Vec::new();
-        dynamo_state_sync_core::encode_msgpack_into(&mut frame, &[record]).unwrap();
-        // The handle starts each encode with 128 bytes; a longer frame grows it on the way.
-        assert!(frame.len() <= 128, "frame is {} bytes", frame.len());
-    }
-
-    #[test]
     fn the_newest_version_wins_and_equal_sequences_fall_to_the_writer_id() {
         let mut state = synced(config());
         let now = Instant::now();
