@@ -924,6 +924,19 @@ impl Inner {
             .fetch_max(sequence.saturating_add(1), Ordering::Relaxed);
     }
 
+    /// A peer bound `session_id` and its update is not applied to this table. An
+    /// initialization in progress remembers it, so that its commit takes a version above the
+    /// peer's instead of the one it reserved.
+    fn mark_replica_ignored(&self, session_id: &str) {
+        if let Some(mut entry) = self.entries.get_mut(&SessionKey::new(session_id))
+            && let AffinityEntry::Initializing {
+                replica_ignored, ..
+            } = entry.value_mut()
+        {
+            *replica_ignored = true;
+        }
+    }
+
     fn apply_recovered_binding(
         &self,
         session_id: String,
@@ -1416,6 +1429,9 @@ fn apply_bus_update(
 ) {
     table.observe_replica_sequence(update.sequence);
     if !accept_worker(update.worker_id) {
+        // Not applied, but a peer did bind this session: an initialization in progress here
+        // must still outrank it when it commits.
+        table.inner.mark_replica_ignored(&update.session_id);
         return;
     }
     let target = update.target();
@@ -2038,6 +2054,42 @@ mod tests {
         assert_eq!(
             table.apply_replica_update("s".to_string(), theirs, peer),
             ReplicaApplyOutcome::IgnoredInitializing
+        );
+        let lease = table.commit(hold, ours).expect("commit");
+        let (target, version) = published.last();
+        assert_eq!(target, ours);
+        assert!(version > peer, "{version:?} must outrank {peer:?}");
+        drop(lease);
+    }
+
+    /// The same race when the peer bound the session to a worker this table does not route
+    /// to yet: the update is dropped before it reaches the entry, and the commit must still
+    /// outrank it, or each router ignores the other's binding until discovery catches up.
+    #[test]
+    fn commit_outranks_a_peer_binding_to_a_worker_this_table_rejects() {
+        let table =
+            SessionAffinity::with_manual_clock(SessionAffinityConfig::new(TTL), Instant::now())
+                .expect("table");
+        let published = Arc::new(PublishedBindings::default());
+        assert!(table.enable_replication(1, published.clone()));
+        let ours = AffinityTarget::new(1, Some(0));
+
+        let mut hold = held(&table);
+        let (_, stamped) = hold.stamp_version(ours).expect("stamp");
+        let peer = AffinityVersion {
+            sequence: stamped.sequence + 5,
+            writer_id: 2,
+        };
+        apply_bus_update(
+            &table,
+            &|_worker_id| false,
+            SessionAffinityUpdate {
+                session_id: "s".to_string(),
+                worker_id: 9,
+                dp_rank: Some(0),
+                sequence: peer.sequence,
+                writer_id: peer.writer_id,
+            },
         );
         let lease = table.commit(hold, ours).expect("commit");
         let (target, version) = published.last();
