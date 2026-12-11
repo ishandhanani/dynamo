@@ -80,7 +80,7 @@ The default hold timeout permits waits of roughly 30 minutes under pressure. Set
 
 Program state is local to each frontend's router instance unless `--router-replica-sync` is set. Without the flag, keep a session's turns on the same frontend when using multiple replicas.
 
-With `--router-replica-sync`, each frontend sends every program change to the other frontends that route the same endpoint and applies theirs: where a program runs, its token footprint, a pause or a resume, and the end of a session. A session's next turn then keeps its worker and its step count on whichever frontend it reaches, and each frontend sizes room from the programs of the whole fleet. Setting the flag changes ThunderAgent's behavior on a deployment that already runs both.
+With `--router-replica-sync`, each frontend sends the program changes it decides to the other frontends that route the same endpoint and applies theirs: where a program runs, its token footprint, a pause or a resume, and the end of a session. It does not send what every frontend reaches without being told: a regular retention expiry, and a worker leaving its view. A session's next turn then keeps its worker and its step count on whichever frontend it reaches, and each frontend sizes room from the programs of the whole fleet. Setting the flag changes ThunderAgent's behavior on a deployment that already runs both.
 
 Replication is best-effort. It is not a strict cluster-wide admission budget, and it has these limits:
 
