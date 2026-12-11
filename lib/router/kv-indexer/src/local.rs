@@ -321,10 +321,6 @@ pub(crate) struct WorkerSessionRow {
 /// The table takes its clock from the caller, which reads it before taking the lock; the
 /// tests pass synthetic instants.
 impl WorkerSessionTable {
-    fn new() -> Self {
-        Self::with_capacity(MAX_WORKER_SESSION_AFFINITY_ENTRIES)
-    }
-
     pub(crate) fn with_capacity(capacity: NonZeroUsize) -> Self {
         Self {
             entries: LruCache::new(capacity),
@@ -523,7 +519,9 @@ impl LocalKvIndexer {
             // Only dumps read a worker's own checkpoints.
             group_residency: Arc::new(KvCacheGroupResidency::for_dumps()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
-            sessions: Arc::new(parking_lot::Mutex::new(WorkerSessionTable::new())),
+            sessions: Arc::new(parking_lot::Mutex::new(WorkerSessionTable::with_capacity(
+                MAX_WORKER_SESSION_AFFINITY_ENTRIES,
+            ))),
             #[cfg(test)]
             dump_build_count: AtomicUsize::new(0),
             #[cfg(test)]
