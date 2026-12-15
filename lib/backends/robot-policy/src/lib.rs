@@ -49,13 +49,23 @@ const HTTP2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // Room for the bounded IDs and protobuf headers around one OpenPI frame.
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
-/// Transient congestion penalty added to `base_e2e_ms` after a fast-reject so a 1-hop retry
-/// routes to a different replica instead of bouncing back onto the saturated worker.
+/// Minimum transient congestion penalty added to `base_e2e_ms` after a fast-reject so an
+/// immediate spillover retry routes to a cooler replica instead of bouncing back.
 const FAST_REJECT_PENALTY_MS: u64 = 150;
+/// Duration a fast-reject penalty stays active unless the replica drains completely idle.
+const FAST_REJECT_PENALTY_TTL_MS: u64 = 150;
+/// Headroom above observed network RTT within which a server rejection is treated as an ingress
+/// fast-reject rather than a late dispatch timeout.
+const FAST_REJECT_RTT_SLACK_MS: u64 = 35;
 
 const UNKNOWN: u8 = 0;
 const SERVING: u8 = 1;
 const NOT_SERVING: u8 = 2;
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    (EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
 
 /// Why a replica cannot serve.
 #[derive(Debug)]
@@ -94,10 +104,29 @@ fn ewma_u64(slot: &AtomicU64, sample: u64) -> u64 {
     next
 }
 
-struct InFlightGuard<'a>(&'a AtomicU64);
+struct InFlightGuard<'a> {
+    replica: &'a PolicyReplica,
+    completed_on_gpu: bool,
+}
+
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let remaining = self
+            .replica
+            .local_in_flight
+            .fetch_sub(1, Ordering::Relaxed)
+            .saturating_sub(1);
+        if remaining == 0 {
+            self.replica.head_started_ms.store(0, Ordering::Relaxed);
+            if self.completed_on_gpu {
+                self.replica.penalty_until_ms.store(0, Ordering::Relaxed);
+            }
+        } else if self.completed_on_gpu {
+            self.replica
+                .head_started_ms
+                .store(monotonic_ms(), Ordering::Relaxed);
+        }
+        self.replica.publish_base_e2e();
     }
 }
 
@@ -110,10 +139,12 @@ struct PolicyReplica {
     contract: OnceLock<(String, Bytes)>,
     /// Server-reported finish estimate plus frontend-observed network RTT.
     estimated_finish_ms: Arc<AtomicU64>,
-    /// Uncontended frontend-observed E2E latency (`prepare + GPU + WAN RTT + gRPC`),
-    /// temporarily elevated by `FAST_REJECT_PENALTY_MS` immediately after a fast-reject.
+    /// Effective E2E base latency exported to `dynamo-metric-load`: equals `raw_base_e2e_ms`
+    /// when idle, subtracts continuous head-batch GPU progress while busy (so
+    /// `base_e2e_ms + active_requests * service_ms` tracks exact remaining drain time), or adds
+    /// a transient penalty immediately after an ingress fast-reject.
     base_e2e_ms: Arc<AtomicU64>,
-    /// Live uncontended E2E EWMA without any transient rejection penalty.
+    /// Live uncontended E2E EWMA without any drain credit or rejection penalty.
     raw_base_e2e_ms: AtomicU64,
     /// Per-request marginal GPU service time (`Describe.estimated_finish_ms` when idle).
     service_ms: Arc<AtomicU64>,
@@ -121,6 +152,12 @@ struct PolicyReplica {
     rtt_ms: AtomicU64,
     /// Active predictions currently in flight from this frontend to this replica.
     local_in_flight: AtomicU64,
+    /// Estimated monotonic ms when the current head batch began GPU execution (`0` when idle).
+    head_started_ms: AtomicU64,
+    /// Monotonic ms until which a transient fast-reject congestion penalty applies.
+    penalty_until_ms: AtomicU64,
+    /// Magnitude of the active transient fast-reject penalty.
+    penalty_ms: AtomicU64,
     closed: CancellationToken,
 }
 
@@ -137,8 +174,46 @@ impl PolicyReplica {
             service_ms: Arc::new(AtomicU64::new(0)),
             rtt_ms: AtomicU64::new(0),
             local_in_flight: AtomicU64::new(0),
+            head_started_ms: AtomicU64::new(0),
+            penalty_until_ms: AtomicU64::new(0),
+            penalty_ms: AtomicU64::new(0),
             closed: CancellationToken::new(),
         }
+    }
+
+    fn effective_raw_base(&self) -> u64 {
+        match self.raw_base_e2e_ms.load(Ordering::Relaxed) {
+            0 => self
+                .service_ms
+                .load(Ordering::Relaxed)
+                .saturating_add(self.rtt_ms.load(Ordering::Relaxed)),
+            measured => measured,
+        }
+    }
+
+    fn publish_base_e2e(&self) {
+        self.publish_base_e2e_at(monotonic_ms());
+    }
+
+    fn publish_base_e2e_at(&self, now: u64) {
+        let base = self.effective_raw_base();
+        let penalty_until = self.penalty_until_ms.load(Ordering::Relaxed);
+        let effective = if penalty_until > now {
+            base.saturating_add(self.penalty_ms.load(Ordering::Relaxed))
+        } else if self.local_in_flight.load(Ordering::Relaxed) > 0 {
+            let started = self.head_started_ms.load(Ordering::Relaxed);
+            if started > 0 && now > started {
+                let srv = self.service_ms.load(Ordering::Relaxed);
+                let max_credit = srv.saturating_mul(9) / 10;
+                let credit = now.saturating_sub(started).min(max_credit);
+                base.saturating_sub(credit)
+            } else {
+                base
+            }
+        } else {
+            base
+        };
+        self.base_e2e_ms.store(effective, Ordering::Relaxed);
     }
 
     fn connect(endpoint: &GrpcEndpoint) -> Result<Self, DynamoError> {
@@ -173,7 +248,7 @@ impl PolicyReplica {
     }
 
     fn update_from_describe(&self, info: &PolicyInfo, rtt_ms: u64) {
-        let ewma_rtt = ewma_u64(&self.rtt_ms, rtt_ms);
+        ewma_u64(&self.rtt_ms, rtt_ms);
         let in_flight = self.local_in_flight.load(Ordering::Relaxed);
         // When the scheduler queue is empty and no local predictions are queued behind it,
         // `info.estimated_finish_ms` is the worker's live per-request GPU service time.
@@ -184,13 +259,8 @@ impl PolicyReplica {
             self.service_ms.store(approx.max(1), Ordering::Relaxed);
         }
         let srv = self.service_ms.load(Ordering::Relaxed);
-        let fallback_base = srv.saturating_add(ewma_rtt);
-        let base = match self.raw_base_e2e_ms.load(Ordering::Relaxed) {
-            0 => fallback_base,
-            measured => measured,
-        };
-        // Clear any stale fast-reject penalty on the next healthy Describe poll.
-        self.base_e2e_ms.store(base, Ordering::Relaxed);
+        let base = self.effective_raw_base();
+        self.publish_base_e2e();
         let server_wait = info.estimated_finish_ms.saturating_sub(srv);
         self.estimated_finish_ms
             .store(base.saturating_add(server_wait), Ordering::Relaxed);
@@ -299,9 +369,20 @@ impl ActionEngine for PolicyReplica {
         let frame = match op {
             PolicyOperation::Metadata => ActionFrame::binary(metadata.clone()),
             PolicyOperation::Predict(mut observation) => {
-                let prev_in_flight = self.local_in_flight.fetch_add(1, Ordering::Relaxed);
-                let _guard = InFlightGuard(&self.local_in_flight);
                 let rtt_ms = self.rtt_ms.load(Ordering::Relaxed) as u32;
+                let prev_in_flight = self.local_in_flight.fetch_add(1, Ordering::Relaxed);
+                let mut guard = InFlightGuard {
+                    replica: self,
+                    completed_on_gpu: false,
+                };
+                if prev_in_flight == 0 {
+                    // Model one-way transport flight before GPU execution begins on WAN replicas.
+                    self.head_started_ms.store(
+                        monotonic_ms().saturating_add((rtt_ms as u64) / 2),
+                        Ordering::Relaxed,
+                    );
+                }
+                self.publish_base_e2e();
                 let client_budget_ms = observation.remaining_ms;
                 // Reserve observed transport RTT (+ 8 ms framing/LAN margin) on the server-side
                 // budget while keeping tonic's client timeout at full `client_budget_ms`, so
@@ -321,28 +402,30 @@ impl ActionEngine for PolicyReplica {
                     ) => frame,
                 };
                 let wall_ms = t0.elapsed().as_millis() as u64;
+                let fast_reject_cutoff = (rtt_ms as u64).saturating_add(FAST_REJECT_RTT_SLACK_MS);
                 if frame.kind == ActionFrameKind::Binary {
+                    guard.completed_on_gpu = true;
                     // Only calibrate uncontended E2E base latency when no other request was
                     // queued ahead of us on this replica, and ignore sub-5ms control RPCs (ping).
                     if prev_in_flight == 0 && wall_ms >= 5 {
-                        let base = ewma_u64(&self.raw_base_e2e_ms, wall_ms);
-                        self.base_e2e_ms.store(base, Ordering::Relaxed);
-                    } else if prev_in_flight > 0 {
-                        // Restore unpenalized base once work is completing cleanly.
-                        let base = self.raw_base_e2e_ms.load(Ordering::Relaxed);
-                        if base > 0 {
-                            self.base_e2e_ms.store(base, Ordering::Relaxed);
-                        }
+                        ewma_u64(&self.raw_base_e2e_ms, wall_ms);
                     }
-                } else if frame.kind == ActionFrameKind::Text && wall_ms < 25 {
-                    // Fast-reject / busy rejection: transiently elevate `base_e2e_ms` so an
-                    // immediate 1-hop spillover retry selects a cooler replica.
-                    let base = self.raw_base_e2e_ms.load(Ordering::Relaxed);
-                    self.base_e2e_ms.store(
-                        base.saturating_add(FAST_REJECT_PENALTY_MS),
+                } else if frame.kind == ActionFrameKind::Text && wall_ms <= fast_reject_cutoff {
+                    // Ingress fast-reject (local or WAN): transiently elevate `base_e2e_ms`
+                    // proportionally to service time so an immediate spillover retry selects a
+                    // cooler replica.
+                    let penalty = self
+                        .service_ms
+                        .load(Ordering::Relaxed)
+                        .saturating_mul(2)
+                        .max(FAST_REJECT_PENALTY_MS);
+                    self.penalty_ms.store(penalty, Ordering::Relaxed);
+                    self.penalty_until_ms.store(
+                        monotonic_ms().saturating_add(FAST_REJECT_PENALTY_TTL_MS),
                         Ordering::Relaxed,
                     );
                 }
+                drop(guard);
                 frame
             }
         };
@@ -353,7 +436,21 @@ impl ActionEngine for PolicyReplica {
     }
 
     async fn engine_lost(&self) -> DynamoError {
-        let failure = lost_after(|| self.check()).await;
+        let drain_tick = async {
+            loop {
+                if self.local_in_flight.load(Ordering::Relaxed) > 0 {
+                    self.publish_base_e2e();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        };
+        let failure = tokio::select! {
+            biased;
+            failure = lost_after(|| self.check()) => failure,
+            _ = drain_tick => unreachable!(),
+        };
         self.closed.cancel();
         self.unserved(&failure)
     }

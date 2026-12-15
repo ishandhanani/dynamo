@@ -77,20 +77,23 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error> fo
                 let router = &router;
                 async move {
                     let request_id = observation.tagged.then(|| observation.request_id.clone());
+                    let orig_remaining_ms = observation.remaining_ms;
                     let started = Instant::now();
-                    for attempt in 0..2 {
+                    for attempt in 0..3 {
+                        let attempt_started = Instant::now();
                         let op = SingleIn::new(PolicyOperation::Predict(observation.clone()));
                         if let Ok(replies) = router.generate(op).await
                             && let Some(frame) = unary_reply(replies).await
                         {
-                            let elapsed_ms = started.elapsed().as_millis() as u32;
-                            if attempt == 0
-                                && elapsed_ms < 25
+                            let attempt_elapsed_ms = attempt_started.elapsed().as_millis() as u32;
+                            let total_elapsed_ms = started.elapsed().as_millis() as u32;
+                            if attempt < 2
+                                && attempt_elapsed_ms < 75
                                 && is_fast_retryable_reject(&frame)
                             {
-                                let can_retry = match observation.remaining_ms {
+                                let can_retry = match orig_remaining_ms {
                                     Some(rem) => {
-                                        let left = rem.saturating_sub(elapsed_ms);
+                                        let left = rem.saturating_sub(total_elapsed_ms);
                                         if left >= 40 {
                                             observation.remaining_ms = Some(left);
                                             true

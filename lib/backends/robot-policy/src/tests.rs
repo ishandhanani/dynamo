@@ -519,6 +519,39 @@ async fn a_tagged_budget_covers_a_connection_that_is_not_ready() {
 }
 
 #[tokio::test]
+async fn publish_base_e2e_credits_head_progress_and_respects_penalty_ttl() {
+    let replica = PolicyReplica::new("http://replica".into(), down());
+    replica.raw_base_e2e_ms.store(180, Ordering::Relaxed);
+    replica.service_ms.store(180, Ordering::Relaxed);
+    let now = 10_000u64;
+
+    // Idle: base_e2e_ms equals raw_base_e2e_ms.
+    replica.publish_base_e2e_at(now);
+    assert_eq!(replica.base_e2e_ms.load(Ordering::Relaxed), 180);
+
+    // Busy with head started 120ms ago: credit shrinks effective base_e2e_ms to 60ms.
+    replica.local_in_flight.store(1, Ordering::Relaxed);
+    replica.head_started_ms.store(now - 120, Ordering::Relaxed);
+    replica.publish_base_e2e_at(now);
+    assert_eq!(replica.base_e2e_ms.load(Ordering::Relaxed), 60);
+
+    // Credit is capped at 90% of service_ms so an unusually slow batch never hits 0 wait.
+    replica.head_started_ms.store(now - 500, Ordering::Relaxed);
+    replica.publish_base_e2e_at(now);
+    assert_eq!(replica.base_e2e_ms.load(Ordering::Relaxed), 18);
+
+    // Active fast-reject penalty overrides drain credit until TTL expires.
+    replica.penalty_ms.store(500, Ordering::Relaxed);
+    replica.penalty_until_ms.store(now + 25, Ordering::Relaxed);
+    replica.publish_base_e2e_at(now);
+    assert_eq!(replica.base_e2e_ms.load(Ordering::Relaxed), 680);
+
+    // Once TTL expires, drain credit resumes automatically.
+    replica.publish_base_e2e_at(now + 30);
+    assert_eq!(replica.base_e2e_ms.load(Ordering::Relaxed), 18);
+}
+
+#[tokio::test]
 async fn a_reply_for_another_request_closes_the_session() {
     let server = spawn_server(b"a", 1).await;
     let frame = tagged("request-1", None, "wrong-id");
