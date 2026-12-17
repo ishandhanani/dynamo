@@ -87,7 +87,7 @@ pub mod session_affinity;
 // Only the tracing guard of the shared test helpers is used here.
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 pub use encoder_router::EncoderRouter;
@@ -614,6 +614,8 @@ pub struct AdmittedFindBestMatchOutcome {
     pub(crate) advisory_load: Option<dynamo_scheduler::host::AdvisoryWorkerLoad>,
     /// Set by the request classifier; replaces the request's `priority` on dispatch.
     pub(crate) backend_priority: Option<i32>,
+    /// The policy class the request classifier set, when it overrode the request's.
+    pub(crate) policy_class: Option<String>,
 }
 
 impl AdmittedFindBestMatchOutcome {
@@ -817,7 +819,7 @@ pub struct KvRouter {
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     cancellation_token: CancellationToken,
     client: Client,
-    is_eagle: bool,
+    lookahead_tokens: u32,
     ingress: Option<Arc<indexer::RuntimeIngress>>,
     tracking_hash: TrackingHashContext,
     tracking_model_name: String,
@@ -869,7 +871,7 @@ impl KvRouter {
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
         shared_cache: Option<Arc<dyn SharedKvCache>>,
         lora_filter: Option<Arc<dynamo_lora::LoraFilter>>,
     ) -> Result<Self> {
@@ -885,7 +887,7 @@ impl KvRouter {
             None,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             shared_cache,
             lora_filter,
         )
@@ -905,7 +907,7 @@ impl KvRouter {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
         shared_cache: Option<Arc<dyn SharedKvCache>>,
         lora_filter: Option<Arc<dynamo_lora::LoraFilter>>,
     ) -> Result<Self> {
@@ -924,7 +926,7 @@ impl KvRouter {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             shared_cache,
             lora_filter.map(|filter| crate::lora_routing::LoraKvPolicy::kv(filter, None)),
             scheduler_load,
@@ -947,7 +949,7 @@ impl KvRouter {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
         shared_cache: Option<Arc<dyn SharedKvCache>>,
         admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
         scheduler_load: SchedulerLoadSender,
@@ -1127,7 +1129,7 @@ impl KvRouter {
                 metric_worker_type,
                 model_name: model_name.clone(),
                 block_size,
-                is_eagle,
+                lookahead_tokens,
                 prefill_load_estimator: prefill_load_estimator.clone(),
                 overloaded_worker_provider,
                 reject_thresholds,
@@ -1185,7 +1187,7 @@ impl KvRouter {
             prefill_load_estimator,
             cancellation_token,
             client,
-            is_eagle,
+            lookahead_tokens,
             ingress: runtime_ingress,
             tracking_hash,
             tracking_model_name,
@@ -1199,7 +1201,8 @@ impl KvRouter {
     }
 
     /// Attach a request classifier before placing this router into service.
-    /// Classifier lifecycles belong to decode/aggregated routing; prefill hops bypass them.
+    /// Classifier lifecycles belong to aggregated routing and, in disaggregated serving, to
+    /// the `PrefillRouter` in front of a prefill set's router.
     pub fn with_request_classifier(self, classifier: impl RequestClassifier) -> Result<Self> {
         self.install_request_classifier(Box::new(classifier))?;
         Ok(self)
@@ -1218,26 +1221,53 @@ impl KvRouter {
         Ok(())
     }
 
+    pub(crate) fn worker_infos_from_configs(
+        configs: &HashMap<WorkerId, ModelRuntimeConfig>,
+    ) -> Vec<WorkerInfo> {
+        configs
+            .iter()
+            .flat_map(|(&worker_id, config)| {
+                let start = config.data_parallel_start_rank();
+                let end = start.saturating_add(config.data_parallel_size());
+                (start..end)
+                    .map(move |rank| WorkerInfo::of(WorkerWithDpRank::new(worker_id, rank), config))
+            })
+            .collect()
+    }
+
     /// Cached per-rank capacity and registration state for this router's classifier.
     pub fn request_classifier_context(&self) -> RequestClassifierContext {
         let workers = self.workers_with_configs.clone();
         let ctx = RequestClassifierContext::new(self.block_size, move || {
-            workers
-                .borrow()
-                .iter()
-                .flat_map(|(&worker_id, config)| {
-                    let start = config.data_parallel_start_rank();
-                    let end = start.saturating_add(config.data_parallel_size());
-                    (start..end).map(move |rank| {
-                        WorkerInfo::of(WorkerWithDpRank::new(worker_id, rank), config)
-                    })
-                })
-                .collect()
+            Self::worker_infos_from_configs(&workers.borrow())
         });
         match &self.classifier_replica_bus {
             Some(bus) => ctx.with_replica_bus(Arc::clone(bus)),
             None => ctx,
         }
+    }
+
+    /// Attach a shared request classifier runtime before placing this router into service.
+    pub(crate) fn install_request_classifier_runtime(
+        &self,
+        runtime: Arc<dynamo_admission::RequestClassifierRuntime>,
+    ) -> Result<()> {
+        if !self
+            .selection
+            .scheduler()
+            .install_request_classifier_runtime(runtime)
+        {
+            anyhow::bail!("request classifier is already configured");
+        }
+        tracing::info!(model = %self.tracking_model_name, "installed shared request classifier runtime");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_classifier_runtime(
+        &self,
+    ) -> Option<Arc<dynamo_admission::RequestClassifierRuntime>> {
+        self.selection.scheduler().request_classifier_runtime()
     }
 
     pub(crate) fn begin_request_lifecycle(
@@ -1282,8 +1312,8 @@ impl KvRouter {
         self.required_worker_inputs
     }
 
-    pub fn is_eagle(&self) -> bool {
-        self.is_eagle
+    pub fn lookahead_tokens(&self) -> u32 {
+        self.lookahead_tokens
     }
 
     fn approximate_lru_rank_registration(
@@ -1438,7 +1468,6 @@ impl KvRouter {
                 token_count,
                 local_hashes.len(),
                 usize::try_from(self.block_size).unwrap_or(usize::MAX),
-                self.is_eagle,
             );
             if let Err(error) = lease
                 .acquire(
@@ -1583,6 +1612,7 @@ impl KvRouter {
             FindBestMatchAdmission::WithAdmission,
             None,
             false,
+            None,
         )
         .await
     }
@@ -1610,6 +1640,7 @@ impl KvRouter {
         admission: FindBestMatchAdmission,
         lora_policy: Option<dynamo_lora::policy::RequestPolicy>,
         needs_uncached_prefill: bool,
+        normalized: Option<Box<dynamo_scheduler::host::NormalizedPrompt>>,
     ) -> anyhow::Result<AdmittedFindBestMatchOutcome> {
         let start = Instant::now();
         if update_states && context_id.is_none() {
@@ -1661,7 +1692,7 @@ impl KvRouter {
                         isl_tokens: None,
                         lora_name: lora_name.as_deref(),
                         cache_namespace: cache_namespace.as_deref(),
-                        is_eagle: Some(self.is_eagle),
+                        lookahead_tokens: Some(self.lookahead_tokens),
                     },
                     router_config_override: router_config_override.cloned(),
                     expected_output_tokens,
@@ -1682,6 +1713,7 @@ impl KvRouter {
                 },
                 !needs_uncached_prefill,
                 refresh,
+                normalized,
             )
             .await;
         if lookup.is_some_and(|lookup| lookup.shared_cache_error)
@@ -1697,6 +1729,7 @@ impl KvRouter {
                     booking: None,
                     advisory_load: None,
                     backend_priority: None,
+                    policy_class: None,
                 });
             }
             Err(SelectionError::Scheduler(error)) => return Err(map_scheduler_error(error)),
@@ -1716,6 +1749,7 @@ impl KvRouter {
             shared_cache_hits,
             booking,
             backend_priority,
+            policy_class,
             ..
         } = selected;
         if update_states && is_admitted_routing && booking.is_none() {
@@ -1854,6 +1888,7 @@ impl KvRouter {
             booking,
             advisory_load,
             backend_priority,
+            policy_class,
         })
     }
 
@@ -1875,7 +1910,7 @@ impl KvRouter {
             block_mm_infos,
             lora_name: lora_name.as_deref(),
             cache_namespace: cache_namespace.as_deref(),
-            is_eagle: Some(self.is_eagle),
+            lookahead_tokens: Some(self.lookahead_tokens),
         };
 
         let maybe_seq_hashes = self
@@ -2090,7 +2125,7 @@ impl KvRouter {
                 block_mm_infos,
                 lora_name,
                 cache_namespace,
-                is_eagle: Some(self.is_eagle),
+                lookahead_tokens: Some(self.lookahead_tokens),
             },
         );
         let tiered_matches = self
@@ -2114,7 +2149,7 @@ impl KvRouter {
             block_mm_infos,
             lora_name,
             cache_namespace,
-            is_eagle: Some(self.is_eagle),
+            lookahead_tokens: Some(self.lookahead_tokens),
         };
         let block_hashes = compute_block_hash_for_seq(tokens, self.block_size, hash_options);
 
@@ -2162,7 +2197,7 @@ impl KvRouter {
             block_mm_infos,
             lora_name,
             cache_namespace,
-            is_eagle: Some(self.is_eagle),
+            lookahead_tokens: Some(self.lookahead_tokens),
         };
         let block_hashes = compute_block_hash_for_seq(tokens, self.block_size, hash_options);
         let num_blocks = block_hashes.len();
@@ -3107,7 +3142,7 @@ mod tests {
             worker_role,
             metric_label,
             None,
-            false,
+            0,
             shared_cache,
             None,
         )
@@ -3331,7 +3366,7 @@ mod tests {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             None,
             SchedulerLoadSender::disabled(parent_token.child_token()),
@@ -3376,7 +3411,7 @@ mod tests {
             Some(WorkerType::Decode),
             "decode",
             Some("served-model".to_string()),
-            false,
+            0,
             None,
             None,
             SchedulerLoadSender::disabled(parent_token.child_token()),
@@ -3424,7 +3459,7 @@ mod tests {
             Some(WorkerType::Decode),
             "decode",
             None,
-            false,
+            0,
             None,
             None,
             SchedulerLoadSender::disabled(parent_token.child_token()),
@@ -3511,7 +3546,7 @@ mod tests {
             Some(WorkerType::Decode),
             "decode",
             None,
-            false,
+            0,
             None,
             None,
         )
@@ -3596,6 +3631,7 @@ mod tests {
                     admission,
                     Default::default(),
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3783,6 +3819,7 @@ mod tests {
                     FindBestMatchAdmission::WithAdmission,
                     Default::default(),
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3932,6 +3969,7 @@ mod tests {
                 FindBestMatchAdmission::WithAdmission,
                 Default::default(),
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -4062,7 +4100,7 @@ mod tests {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             Some(Arc::new(LoraFilter::new(routing, tracker.clone()))),
         )
@@ -4412,7 +4450,7 @@ mod tests {
                 block_mm_infos: None,
                 lora_name: None,
                 cache_namespace: None,
-                is_eagle: Some(false),
+                lookahead_tokens: Some(0),
             },
         );
         let expected_sequence = compute_seq_hash_for_block(&expected_local);

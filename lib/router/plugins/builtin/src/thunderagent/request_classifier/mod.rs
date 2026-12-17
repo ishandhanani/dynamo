@@ -66,8 +66,9 @@ type ProgramSync = BatchedStateSyncHandle<ProgramWireEvent, Vec<ProgramWireEvent
 const CAPACITY_SNAPSHOT_TTL: Duration = Duration::from_millis(100);
 
 fn capacity_provider(context: RequestClassifierContext) -> Arc<dyn WorkerCapacityProvider> {
-    let block_size = u64::from(context.block_size());
     Arc::new(move || {
+        // The host changes the block size when it rebuilds the worker pool.
+        let block_size = u64::from(context.block_size());
         let workers = context.workers();
         let live_workers = workers.iter().map(|worker| worker.worker());
         let capacities = workers.iter().filter_map(|worker| {
@@ -395,7 +396,7 @@ impl DispatchGate for ThunderAgentGate {
         // sessionless head: it goes without the snapshot or the ledger lock.
         let info = head.info();
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
-            return DispatchDecision::Go { target: None };
+            return DispatchDecision::go(None);
         };
         let now = Instant::now();
         let capacities = self.inner.capacities(now);
@@ -521,7 +522,7 @@ mod tests {
         let gate = classifier.dispatch_gate().unwrap();
         let head = head(request_id, session, tokens);
         let worker = match gate.check(&head) {
-            DispatchDecision::Go { target } => target.expect("target worker"),
+            DispatchDecision::Go { target, .. } => target.expect("target worker"),
             other => panic!("expected Go, got {other:?}"),
         };
         gate.dispatched(&head, Some(worker));
@@ -610,6 +611,27 @@ mod tests {
         assert!(!snapshot.is_live(WorkerWithDpRank::new(3, 0)));
     }
 
+    #[test]
+    fn capacity_follows_the_hosts_block_size() {
+        let block_size = Arc::new(std::sync::atomic::AtomicU32::new(64));
+        let context = dynamo_kv_router::plugins::testing::request_classifier_context(
+            Arc::clone(&block_size),
+            || {
+                vec![WorkerInfo::new(
+                    WorkerWithDpRank::new(1, 0),
+                    WorkerCapacity::new(None, Some(100)),
+                )]
+            },
+        );
+        let provider = capacity_provider(context);
+        let worker = WorkerWithDpRank::new(1, 0);
+        assert_eq!(provider.snapshot().capacity(worker), Some(6_400));
+
+        // The host rebuilt the pool with a smaller block size.
+        block_size.store(32, Ordering::Release);
+        assert_eq!(provider.snapshot().capacity(worker), Some(3_200));
+    }
+
     #[tokio::test]
     async fn classify_returns_at_once_and_the_gate_decides() {
         // Room for one 200-token turn plus its buffer, not two.
@@ -631,9 +653,7 @@ mod tests {
         // a fits; b must wait for room, with a forced-dispatch time.
         assert_eq!(
             gate.check(&head("a1", &session_a, 200)),
-            DispatchDecision::Go {
-                target: Some(WorkerWithDpRank::new(1, 0))
-            }
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
         );
         gate.dispatched(
             &head("a1", &session_a, 200),
@@ -653,7 +673,7 @@ mod tests {
                 "default",
                 Instant::now()
             )),
-            DispatchDecision::Go { target: None }
+            DispatchDecision::go(None)
         );
 
         // a's turn ends at 50 context tokens: the ledger changes and the queue is woken for b.
@@ -674,9 +694,7 @@ mod tests {
         assert!(wakes.load(Ordering::Relaxed) > before);
         assert_eq!(
             gate.check(&head("b1", &session_b, 200)),
-            DispatchDecision::Go {
-                target: Some(WorkerWithDpRank::new(1, 0))
-            }
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
         );
     }
 
@@ -707,16 +725,14 @@ mod tests {
         assert!(classify(&mut classifier, request).is_ok());
         assert_eq!(
             gate.check(&head("a1", &session, 200)),
-            DispatchDecision::Go { target: Some(pin) }
+            DispatchDecision::go(Some(pin))
         );
 
         assert!(classify(&mut classifier, session_request("b1", "b", 200)).is_ok());
         let unpinned = SessionContext::new("b".into(), None, None, None);
         assert_eq!(
             gate.check(&head("b1", &unpinned, 200)),
-            DispatchDecision::Go {
-                target: Some(WorkerWithDpRank::new(1, 0))
-            }
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
         );
     }
 
