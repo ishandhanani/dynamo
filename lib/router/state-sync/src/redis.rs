@@ -29,7 +29,10 @@ use dynamo_router_data_layer::{
     DataLayerWriter, PoolSnapshot, PoolStateHandle, WorkerLoadTotals, WorkerMetricBatch,
     now_epoch_ms,
 };
-use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
+use dynamo_session_affinity::{
+    AffinityReplicaSink, AffinityTarget, AffinityVersion, SessionAffinity,
+};
 use dynamo_state_sync_core::{
     AsyncReplicaPublisher, Bytes, DEFAULT_CHANNEL_CAPACITY, InboundHandler, InboundItem,
     ReplicaBus, ReplicaBusError, ReplicaChannel, ReplicaEnvelope, ReplicaMessageError,
@@ -263,6 +266,14 @@ impl RedisReplicaBus {
 
     pub fn close(&self) {
         self.state.shutdown_all();
+    }
+
+    pub fn connection_manager(&self) -> ConnectionManager {
+        self.conn_mgr.clone()
+    }
+
+    pub fn client(&self) -> &::redis::Client {
+        &self.client
     }
 
     fn channel_name(&self, topic: &str) -> String {
@@ -836,6 +847,457 @@ impl RedisDataLayerStore {
     }
 }
 
+/// Atomic Lua CAS upsert for one session affinity binding (`dyn:{pool}:sess:{session_id}`).
+///
+/// Mirrors `AffinityVersion` total order (`sequence` first, then `writer_id`) and
+/// refreshes TTL on equal matching updates. Optionally PUBLISHes the framed update
+/// to peers in the same round-trip when `ARGV[6]` is non-empty.
+///
+/// Returns: 1 = updated, 2 = TTL refreshed, 0 = rejected (stale version).
+const UPSERT_SESSION_AFFINITY_LUA: &str = r#"
+local key = KEYS[1]
+local w = ARGV[1]
+local dp = ARGV[2]
+local seq = tonumber(ARGV[3])
+local wid = tonumber(ARGV[4])
+local ttl_ms = tonumber(ARGV[5])
+local channel = ARGV[6]
+local frame = ARGV[7]
+
+local cur = redis.call("HMGET", key, "seq", "wid", "w", "dp")
+local cur_seq = tonumber(cur[1])
+local cur_wid = tonumber(cur[2])
+
+if cur_seq == nil or seq > cur_seq or (seq == cur_seq and wid > cur_wid) then
+    redis.call("HSET", key, "w", w, "dp", dp, "seq", ARGV[3], "wid", ARGV[4])
+    if ttl_ms > 0 then
+        redis.call("PEXPIRE", key, ttl_ms)
+    end
+    if channel ~= "" then
+        redis.call("PUBLISH", channel, frame)
+    end
+    return 1
+end
+
+if seq == cur_seq and wid == cur_wid and cur[3] == w and cur[4] == dp then
+    if ttl_ms > 0 then
+        redis.call("PEXPIRE", key, ttl_ms)
+    end
+    return 2
+end
+
+return 0
+"#;
+
+const SESSION_PAYLOAD_HEADER_BYTES: usize = 8 + 1 + 4 + 8 + 8;
+
+fn session_affinity_key(pool: &str, session_id: &str) -> String {
+    format!("dyn:{{{pool}}}:sess:{session_id}")
+}
+
+fn session_affinity_channel(pool: &str) -> String {
+    format!("dyn:{{{pool}}}:ch:sess")
+}
+
+fn encode_session_update(
+    session_id: &str,
+    target: AffinityTarget,
+    version: AffinityVersion,
+) -> Bytes {
+    let mut buf = BytesMut::with_capacity(SESSION_PAYLOAD_HEADER_BYTES + session_id.len());
+    buf.put_u64_le(target.worker_id);
+    match target.dp_rank {
+        Some(dp) => {
+            buf.put_u8(1);
+            buf.put_u32_le(dp);
+        }
+        None => {
+            buf.put_u8(0);
+            buf.put_u32_le(0);
+        }
+    }
+    buf.put_u64_le(version.sequence);
+    buf.put_u64_le(version.writer_id);
+    buf.put_slice(session_id.as_bytes());
+    buf.freeze()
+}
+
+fn decode_session_update(raw: &[u8]) -> Option<(String, AffinityTarget, AffinityVersion)> {
+    if raw.len() < SESSION_PAYLOAD_HEADER_BYTES {
+        return None;
+    }
+    let worker_id = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let dp_rank = match raw[8] {
+        0 => None,
+        1 => Some(u32::from_le_bytes(raw[9..13].try_into().ok()?)),
+        _ => return None,
+    };
+    let sequence = u64::from_le_bytes(raw[13..21].try_into().ok()?);
+    let writer_id = u64::from_le_bytes(raw[21..29].try_into().ok()?);
+    let session_id = std::str::from_utf8(&raw[29..]).ok()?.to_string();
+    Some((
+        session_id,
+        AffinityTarget::new(worker_id, dp_rank),
+        AffinityVersion {
+            sequence,
+            writer_id,
+        },
+    ))
+}
+
+/// Configuration for [`RedisSessionAffinityStore`].
+#[derive(Debug, Clone)]
+pub struct RedisSessionAffinityConfig {
+    /// Pool identifier used inside `{pool}` cluster hash tags.
+    pub pool: String,
+    pub outbound_capacity: usize,
+    pub reconnect_backoff: Duration,
+}
+
+impl RedisSessionAffinityConfig {
+    pub fn new(pool: impl Into<String>) -> Self {
+        Self {
+            pool: pool.into(),
+            outbound_capacity: DEFAULT_CHANNEL_CAPACITY,
+            reconnect_backoff: Duration::from_millis(200),
+        }
+    }
+}
+
+/// Outcome of an atomic Lua CAS session binding write to Redis / Valkey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedisSessionWriteOutcome {
+    Updated,
+    Refreshed,
+    RejectedStale,
+}
+
+struct PendingSessionWrite {
+    session_id: String,
+    target: AffinityTarget,
+    version: AffinityVersion,
+}
+
+struct RedisAffinitySink {
+    outbound_tx: mpsc::Sender<PendingSessionWrite>,
+}
+
+impl AffinityReplicaSink for RedisAffinitySink {
+    fn publish(&self, session_id: &str, target: AffinityTarget, version: AffinityVersion) {
+        if let Err(err) = self.outbound_tx.try_send(PendingSessionWrite {
+            session_id: session_id.to_string(),
+            target,
+            version,
+        }) {
+            tracing::trace!(
+                worker_id = target.worker_id,
+                dp_rank = ?target.dp_rank,
+                %err,
+                "dropping best-effort Redis session affinity write"
+            );
+        }
+    }
+}
+
+/// Drop guard owning the background Redis write-through + Pub/Sub tasks for a [`SessionAffinity`].
+pub struct RedisSessionAffinityHandle {
+    ready_rx: watch::Receiver<bool>,
+    cancel: CancellationToken,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl RedisSessionAffinityHandle {
+    pub async fn wait_subscribed(&self, timeout: Duration) -> Result<()> {
+        let mut rx = self.ready_rx.clone();
+        if *rx.borrow() {
+            return Ok(());
+        }
+        tokio::time::timeout(timeout, async {
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return Ok(());
+                }
+            }
+            Err(anyhow!(
+                "Redis session affinity subscriber closed before ready"
+            ))
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for Redis session affinity SUBSCRIBE"))?
+    }
+
+    pub fn shutdown_now(&self) {
+        self.cancel.cancel();
+        for task in std::mem::take(&mut *self.tasks.lock()) {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for RedisSessionAffinityHandle {
+    fn drop(&mut self) {
+        self.shutdown_now();
+    }
+}
+
+/// Durable-for-TTL Redis / Valkey backing store for [`SessionAffinity`].
+///
+/// Shares the same `ConnectionManager` as [`RedisReplicaBus`] and [`RedisDataLayerStore`]:
+/// - Steady-state reads stay local in `SessionAffinity` (`DashMap`).
+/// - Commits/rebinds write through asynchronously via atomic Lua CAS (`AffinityVersion` ordering)
+///   and fan out to peers over Pub/Sub in the same round-trip.
+/// - Cold-miss requests on newly started/restarted routers call [`Self::lookup_and_hydrate`]
+///   with a tight timeout (fail-open) to recover active sessions bound before startup.
+#[derive(Clone)]
+pub struct RedisSessionAffinityStore {
+    client: ::redis::Client,
+    conn_mgr: ConnectionManager,
+    config: RedisSessionAffinityConfig,
+    upsert_script: ::redis::Script,
+}
+
+impl RedisSessionAffinityStore {
+    pub async fn connect(url: &str, config: RedisSessionAffinityConfig) -> Result<Self> {
+        let normalized = normalize_redis_url(url);
+        let client = ::redis::Client::open(normalized.as_str())
+            .with_context(|| format!("invalid Redis/Valkey URL: {url}"))?;
+        let mut conn_mgr = client
+            .get_connection_manager()
+            .await
+            .context("failed to connect to Redis/Valkey")?;
+        let _: String = ::redis::cmd("PING")
+            .query_async(&mut conn_mgr)
+            .await
+            .context("Redis/Valkey PING failed")?;
+        Ok(Self::from_parts(client, conn_mgr, config))
+    }
+
+    pub fn from_parts(
+        client: ::redis::Client,
+        conn_mgr: ConnectionManager,
+        config: RedisSessionAffinityConfig,
+    ) -> Self {
+        Self {
+            client,
+            conn_mgr,
+            config,
+            upsert_script: ::redis::Script::new(UPSERT_SESSION_AFFINITY_LUA),
+        }
+    }
+
+    /// Atomically persists a session binding with `AffinityVersion` CAS ordering and TTL.
+    /// When `publish_source_id` is `Some(id)`, publishes the framed update to peers in the
+    /// same Lua execution.
+    pub async fn write_binding(
+        &self,
+        session_id: &str,
+        target: AffinityTarget,
+        version: AffinityVersion,
+        ttl: Duration,
+        publish_source_id: Option<u64>,
+    ) -> Result<RedisSessionWriteOutcome> {
+        let key = session_affinity_key(&self.config.pool, session_id);
+        let dp_str = target.dp_rank.map(|dp| dp.to_string()).unwrap_or_default();
+        let ttl_ms = ttl.as_millis() as u64;
+
+        let (channel, frame): (String, Bytes) = match publish_source_id {
+            Some(source_id) => {
+                let payload = encode_session_update(session_id, target, version);
+                (
+                    session_affinity_channel(&self.config.pool),
+                    encode_frame(source_id, &payload),
+                )
+            }
+            None => (String::new(), Bytes::new()),
+        };
+
+        let mut conn = self.conn_mgr.clone();
+        let code: i64 = self
+            .upsert_script
+            .key(key)
+            .arg(target.worker_id)
+            .arg(dp_str)
+            .arg(version.sequence)
+            .arg(version.writer_id)
+            .arg(ttl_ms)
+            .arg(channel)
+            .arg(frame.as_ref())
+            .invoke_async(&mut conn)
+            .await
+            .context("Redis session affinity CAS upsert failed")?;
+
+        Ok(match code {
+            1 => RedisSessionWriteOutcome::Updated,
+            2 => RedisSessionWriteOutcome::Refreshed,
+            _ => RedisSessionWriteOutcome::RejectedStale,
+        })
+    }
+
+    /// Looks up one session in Redis on a local cache miss (bounded by `timeout`) and,
+    /// if present and accepted by `accept_worker`, hydrates `table` via
+    /// [`SessionAffinity::apply_replica_update`] (preserving `Initializing` holds and
+    /// `AffinityVersion` ordering).
+    pub async fn lookup_and_hydrate(
+        &self,
+        table: &SessionAffinity,
+        session_id: &str,
+        timeout: Duration,
+        accept_worker: impl Fn(WorkerId) -> bool,
+    ) -> Result<Option<AffinityTarget>> {
+        let key = session_affinity_key(&self.config.pool, session_id);
+        let mut conn = self.conn_mgr.clone();
+        let fields: HashMap<String, String> = tokio::time::timeout(timeout, conn.hgetall(&key))
+            .await
+            .map_err(|_| anyhow!("Redis session lookup timed out for {session_id:?}"))?
+            .context("Redis session HGETALL failed")?;
+
+        if fields.is_empty() {
+            return Ok(None);
+        }
+
+        let Some(worker_id) = fields.get("w").and_then(|s| s.parse::<WorkerId>().ok()) else {
+            return Ok(None);
+        };
+        let dp_rank: Option<DpRank> = match fields.get("dp").map(String::as_str) {
+            Some("") | None => None,
+            Some(raw) => Some(raw.parse::<DpRank>().context("invalid dp_rank in Redis")?),
+        };
+        let Some(sequence) = fields.get("seq").and_then(|s| s.parse::<u64>().ok()) else {
+            return Ok(None);
+        };
+        let Some(writer_id) = fields.get("wid").and_then(|s| s.parse::<u64>().ok()) else {
+            return Ok(None);
+        };
+
+        table.observe_replica_sequence(sequence);
+        if !accept_worker(worker_id) {
+            return Ok(None);
+        }
+
+        let target = AffinityTarget::new(worker_id, dp_rank);
+        let version = AffinityVersion {
+            sequence,
+            writer_id,
+        };
+        let _ = table.apply_replica_update(session_id.to_string(), target, version);
+        Ok(Some(target))
+    }
+
+    /// Attaches `table` to Redis write-through CAS persistence + Pub/Sub peer fan-out.
+    /// Returns `None` if replication was already enabled on `table`.
+    pub fn attach(
+        &self,
+        table: &SessionAffinity,
+        writer_id: u64,
+        accept_worker: impl Fn(WorkerId) -> bool + Send + Sync + 'static,
+        cancel: CancellationToken,
+    ) -> Option<RedisSessionAffinityHandle> {
+        let (outbound_tx, mut outbound_rx) =
+            mpsc::channel::<PendingSessionWrite>(self.config.outbound_capacity.max(1));
+        let sink = Arc::new(RedisAffinitySink { outbound_tx });
+        if !table.enable_replication(writer_id, sink) {
+            return None;
+        }
+
+        let child_cancel = cancel.child_token();
+        let ttl = table.ttl();
+        let writer_store = self.clone();
+        let writer_cancel = child_cancel.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break,
+                    maybe_write = outbound_rx.recv() => {
+                        let Some(write) = maybe_write else { break };
+                        if let Err(err) = writer_store
+                            .write_binding(
+                                &write.session_id,
+                                write.target,
+                                write.version,
+                                ttl,
+                                Some(writer_id),
+                            )
+                            .await
+                        {
+                            tracing::trace!(%err, session_id = %write.session_id, "Redis session write-through failed");
+                        }
+                    }
+                }
+            }
+        });
+
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let client = self.client.clone();
+        let channel = session_affinity_channel(&self.config.pool);
+        let backoff = self.config.reconnect_backoff;
+        let weak_table = table.downgrade();
+        let sub_cancel = child_cancel.clone();
+        let sub_task = tokio::spawn(async move {
+            loop {
+                if sub_cancel.is_cancelled() {
+                    break;
+                }
+                let mut pubsub = match client.get_async_pubsub().await {
+                    Ok(ps) => ps,
+                    Err(err) => {
+                        tracing::debug!(%err, %channel, "Redis session pubsub connect failed; retrying");
+                        tokio::select! {
+                            _ = sub_cancel.cancelled() => break,
+                            _ = tokio::time::sleep(backoff) => continue,
+                        }
+                    }
+                };
+                if let Err(err) = pubsub.subscribe(&channel).await {
+                    tracing::debug!(%err, %channel, "Redis session SUBSCRIBE failed; retrying");
+                    tokio::select! {
+                        _ = sub_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(backoff) => continue,
+                    }
+                }
+                let _ = ready_tx.send(true);
+
+                let mut stream = pubsub.into_on_message();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = sub_cancel.cancelled() => return,
+                        msg = stream.next() => {
+                            let Some(msg) = msg else { break };
+                            let Some((source_id, payload)) = decode_frame(msg.get_payload_bytes()) else {
+                                continue;
+                            };
+                            if source_id == writer_id {
+                                continue;
+                            }
+                            let Some((session_id, target, version)) = decode_session_update(&payload) else {
+                                continue;
+                            };
+                            let Some(table) = weak_table.upgrade() else {
+                                return;
+                            };
+                            table.observe_replica_sequence(version.sequence);
+                            if accept_worker(target.worker_id) {
+                                let _ = table.apply_replica_update(session_id, target, version);
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = sub_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            }
+        });
+
+        Some(RedisSessionAffinityHandle {
+            ready_rx,
+            cancel: child_cancel,
+            tasks: Mutex::new(vec![writer_task, sub_task]),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,5 +1542,141 @@ mod tests {
                 active_decode_blocks: 10,
             })
         );
+    }
+
+    #[test]
+    fn session_affinity_frame_and_key_helpers_round_trip() {
+        let target_dp = AffinityTarget::new(11, Some(3));
+        let version = AffinityVersion {
+            sequence: 77,
+            writer_id: 9,
+        };
+        let encoded = encode_session_update("sess-abc", target_dp, version);
+        assert_eq!(
+            decode_session_update(&encoded),
+            Some(("sess-abc".to_string(), target_dp, version))
+        );
+
+        let target_no_dp = AffinityTarget::new(22, None);
+        let encoded_no_dp = encode_session_update("\u{1}sg:deadbeef", target_no_dp, version);
+        assert_eq!(
+            decode_session_update(&encoded_no_dp),
+            Some(("\u{1}sg:deadbeef".to_string(), target_no_dp, version))
+        );
+        assert_eq!(
+            session_affinity_key("qwen", "sess-abc"),
+            "dyn:{qwen}:sess:sess-abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn redis_session_affinity_syncs_cas_and_cold_starts_new_router() {
+        use dynamo_session_affinity::{SessionAffinityConfig, SessionAffinityMode};
+
+        let Some(url) = valkey_test_url() else {
+            return;
+        };
+        let pool = format!("sess-pool-{}", rand::random::<u64>());
+        let store = RedisSessionAffinityStore::connect(&url, RedisSessionAffinityConfig::new(pool))
+            .await
+            .expect("connect session store");
+
+        let cfg = SessionAffinityConfig::new(Duration::from_secs(10))
+            .with_mode(SessionAffinityMode::Hard);
+        let table_a = SessionAffinity::with_config(cfg).unwrap();
+        let table_b = SessionAffinity::with_config(cfg).unwrap();
+        let cancel = CancellationToken::new();
+
+        let handle_a = store
+            .attach(&table_a, 101, |_| true, cancel.clone())
+            .expect("attach A");
+        let handle_b = store
+            .attach(&table_b, 202, |_| true, cancel.clone())
+            .expect("attach B");
+        handle_a
+            .wait_subscribed(Duration::from_secs(2))
+            .await
+            .expect("A subscribed");
+        handle_b
+            .wait_subscribed(Duration::from_secs(2))
+            .await
+            .expect("B subscribed");
+
+        // 1. Router A acquires & commits session -> atomic Redis CAS + Pub/Sub fan-out to Router B.
+        let expected_target = AffinityTarget::new(7, Some(1));
+        let init = match table_a.try_acquire("agent-sess-1", None).unwrap() {
+            dynamo_session_affinity::AcquireStep::Held(
+                dynamo_session_affinity::Hold::Initialize(init),
+            ) => init,
+            _ => panic!("expected AcquireStep::Held(Hold::Initialize)"),
+        };
+        let _lease = init.commit(expected_target).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if table_b.query_target("agent-sess-1", None).unwrap() == Some(expected_target) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for Router B session affinity sync"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. Atomic Lua CAS rejects stale version (seq=0) and refreshes equal version.
+        let stale_outcome = store
+            .write_binding(
+                "agent-sess-1",
+                AffinityTarget::new(999, Some(0)),
+                AffinityVersion {
+                    sequence: 0,
+                    writer_id: 999,
+                },
+                Duration::from_secs(10),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_outcome, RedisSessionWriteOutcome::RejectedStale);
+
+        // 3. Brand-new cold Router C (missed earlier Pub/Sub) recovers the binding via lookup_and_hydrate.
+        let table_c = SessionAffinity::with_config(cfg).unwrap();
+        assert_eq!(table_c.query_target("agent-sess-1", None).unwrap(), None);
+
+        let hydrated = store
+            .lookup_and_hydrate(&table_c, "agent-sess-1", Duration::from_secs(1), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(hydrated, Some(expected_target));
+        assert_eq!(
+            table_c.query_target("agent-sess-1", None).unwrap(),
+            Some(expected_target)
+        );
+
+        // 4. Short TTL key expires cleanly in Redis.
+        let short_outcome = store
+            .write_binding(
+                "ephemeral-sess",
+                AffinityTarget::new(3, None),
+                AffinityVersion {
+                    sequence: 1,
+                    writer_id: 101,
+                },
+                Duration::from_millis(200),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_outcome, RedisSessionWriteOutcome::Updated);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let expired = store
+            .lookup_and_hydrate(&table_c, "ephemeral-sess", Duration::from_secs(1), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(expired, None);
+
+        cancel.cancel();
     }
 }

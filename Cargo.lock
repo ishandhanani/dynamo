@@ -4329,6 +4329,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-session-affinity",
  "dynamo-slot-tracker",
  "dynamo-state-sync-core",
  "dynamo-tokens",
