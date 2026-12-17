@@ -18,6 +18,8 @@ ckf-diagnostics = []
 # Exports the test fixtures and test-only handles that the tests of dynamo-router-host,
 # dynamo-discovery, and dynamo-pool-relay reuse.
 testing = []
+# Redis / Valkey RESP-compatible replica bus and DataLayer backing store.
+redis = ["dep:redis", "dep:dynamo-router-data-layer"]
 
 [dependencies]
 # repo
@@ -29,6 +31,7 @@ dynamo-kv-indexer = { workspace = true, features = ["export"] }
 dynamo-kv-router = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
+dynamo-router-data-layer = { workspace = true, optional = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
@@ -47,6 +50,7 @@ futures = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
+redis = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
