@@ -7,6 +7,7 @@
 //! it. Every item but [`BusyThresholdsHostExt`] is re-exported from its owning module; this
 //! list is the host contract.
 
+pub use crate::block_tracker::PromptEdge;
 pub use crate::booking::SchedulerBookingDescriptor;
 pub use crate::busy::{BusyRanksExt, BusyThresholds, RankLoad};
 pub use crate::decode_progress::{DecodeProgress, DecodeProgressUpdate};
@@ -16,6 +17,8 @@ pub use crate::multi_worker::{
     SequencePublisher, SequenceRequest, SequenceSubscriber,
 };
 pub use crate::prompt_registry::WorkerLoadProjection;
+pub use crate::read::{AllRanks, SlotEligibility, SlotReader, SlotTrackerView};
+pub use crate::single::{InflightRequest, SlotSnapshot, TrackedSequence};
 pub use crate::topology::WorkerDpRange;
 pub use crate::wire::{
     ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin, PrefillLoadHint,

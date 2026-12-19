@@ -123,6 +123,10 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
         self.tracker.worker_load_reader(decay_now)
     }
 
+    pub(super) fn slot_reader(&self) -> dynamo_slot_tracker::host::SlotReader<'_> {
+        self.tracker.slot_reader()
+    }
+
     #[inline(always)]
     pub(super) fn decode_progress_for(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress> {
         self.tracker.decode_progress_for(worker)

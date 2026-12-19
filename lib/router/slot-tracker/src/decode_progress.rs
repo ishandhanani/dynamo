@@ -46,6 +46,10 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    pub(crate) fn generated_tokens(self) -> Option<usize> {
+        self.valid.then_some(self.generated_tokens)
+    }
+
     fn remaining(self) -> usize {
         (self.output_limit as usize).saturating_sub(self.generated_tokens)
     }

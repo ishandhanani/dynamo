@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Persistent columnar pool-state [`DataLayer`] for Dynamo routers.
+//! Router bookkeeping through [`DataLayer::read`] and persistent pool snapshots.
+//! A [`read::ReadView`] borrows native host data for a single decision. Live reads
+//! and prompt-specific queries stay local to that decision and are never replicated.
 //!
 //! Produces immutable [`PoolSnapshot`] values published both through an `ArcSwap`
 //! for lock-free request-path reads (`PoolStateHandle::latest`) and through a
@@ -12,6 +14,7 @@
 pub mod grpc_ingest;
 pub mod ingest;
 mod layer;
+pub mod read;
 mod snapshot;
 mod sync;
 

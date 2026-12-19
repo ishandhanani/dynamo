@@ -137,8 +137,9 @@ pub enum WorkerSelectionInput<'a, C: WorkerConfigLike> {
         resident_blocks: Option<&'a ResidentBlockCounts>,
         /// Live lookup for this selection; never retained in prepared rows.
         decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
-        /// Lent DataLayer pool snapshot for components declaring `WorkerInputs::WORKER_METRICS`.
+        /// Lent DataLayer pool snapshot for components declaring `WorkerInputs::WORKER_METRICS` or `RouterInputs::POOL_STATE`.
         pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+        queue: Option<&'a dynamo_worker_selection::host::QueueContext<'a>>,
     },
 }
 
@@ -164,6 +165,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
             resident_blocks: None,
             decode_progress: None,
             pool_snapshot: None,
+            queue: None,
         }
     }
 
@@ -187,6 +189,15 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
             decode_progress, ..
         } = &mut self;
         *decode_progress = source;
+        self
+    }
+
+    pub(crate) fn with_queue(
+        mut self,
+        context: &'a dynamo_worker_selection::host::QueueContext<'a>,
+    ) -> Self {
+        let Self::Configured { queue, .. } = &mut self;
+        *queue = Some(context);
         self
     }
 
@@ -307,6 +318,7 @@ pub(super) struct SelectionRowSource<'a, C: WorkerConfigLike> {
     resident_blocks: Option<&'a ResidentBlockCounts>,
     decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
     pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    queue: Option<&'a dynamo_worker_selection::host::QueueContext<'a>>,
     /// The cache-owner block counts, pinned from `resident_blocks` on the first read: a
     /// selection that reads none pins nothing.
     cache_owner_counts: OnceCell<Option<CacheOwnerBlockCounts>>,
@@ -333,6 +345,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
             resident_blocks: None,
             decode_progress: None,
             pool_snapshot: None,
+            queue: None,
             cache_owner_counts: OnceCell::new(),
             tracked: request.mode.is_tracked(),
             kv_transfer_sources: OnceCell::new(),
@@ -346,6 +359,8 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         let resident_blocks = input.resident_blocks();
         let decode_progress = input.decode_progress();
         let pool_snapshot = input.pool_snapshot();
+        let WorkerSelectionInput::Configured { queue, .. } = &input;
+        let queue = *queue;
         let (workers, request, eligibility, block_size) = input.into_configured();
         eligibility.validate_pinned_worker_allowed()?;
         if let Some(worker) = eligibility.pinned_worker() {
@@ -363,6 +378,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         source.resident_blocks = resident_blocks;
         source.decode_progress = decode_progress;
         source.pool_snapshot = pool_snapshot;
+        source.queue = queue;
         Ok(source)
     }
 
@@ -565,7 +581,45 @@ impl<C: WorkerConfigLike> CandidateRank for SelectionRank<'_, '_, C> {
     }
 }
 
+/// Highest raw cached-prefix tokens over workers eligible under `eligibility`, starting
+/// from the selector's own maximum. Workers with no overlap contribute zero, so only the
+/// workers present in the tier overlap maps are visited.
+pub(crate) fn best_eligible_raw_cached_tokens<C: WorkerConfigLike>(
+    workers: &HashMap<WorkerId, C>,
+    request: &SchedulingRequest,
+    eligibility: RoutingEligibility<'_>,
+    selector_max: usize,
+    block_size: u32,
+) -> usize {
+    let tiers = &request.overlap.tier_overlap_blocks;
+    tiers
+        .device
+        .keys()
+        .chain(tiers.host_pinned.keys())
+        .chain(tiers.disk.keys())
+        .filter(|&&worker| eligibility.validate_worker_rank(workers, worker).is_ok())
+        .map(|&worker| request.raw_cached_tokens_for(worker, block_size))
+        .fold(selector_max, usize::max)
+}
 impl<C: WorkerConfigLike> CandidateRowSource for SelectionRowSource<'_, C> {
+    fn selection_signals(&self) -> dynamo_worker_selection::host::SelectionSignals<'_> {
+        let tiers = &self.request.overlap.tier_overlap_blocks;
+        dynamo_worker_selection::host::SelectionSignals {
+            sequence_hashes: self.request.token_seq.as_deref(),
+            policy_class: self
+                .queue
+                .and_then(|q| q.policy_class)
+                .or(self.request.policy_class.as_deref()),
+            tracked: Some(self.tracked),
+            queue: self.queue,
+            tiers: Some(tiers),
+        }
+    }
+
+    fn rank_ids(&self) -> Box<dyn Iterator<Item = WorkerWithDpRank> + '_> {
+        self.eligibility.eligible_rank_ids(self.workers)
+    }
+
     #[inline(always)]
     fn visit_ranks<V: RankVisitor>(&self, visitor: &mut V) {
         self.eligibility
@@ -576,6 +630,70 @@ impl<C: WorkerConfigLike> CandidateRowSource for SelectionRowSource<'_, C> {
                     config,
                 })
             });
+    }
+
+    fn find_rank(
+        &self,
+        matches: &mut dyn FnMut(WorkerWithDpRank) -> bool,
+    ) -> Option<WorkerWithDpRank> {
+        let mut choice = None;
+        self.eligibility
+            .any_eligible_worker_rank(self.workers, |worker, _| {
+                choice = matches(worker).then_some(worker);
+                choice.is_some()
+            });
+        choice
+    }
+
+    fn eligible(&self, worker: WorkerWithDpRank) -> bool {
+        self.eligibility
+            .pinned_worker()
+            .is_none_or(|pin| pin == worker)
+            && self
+                .eligibility
+                .validate_worker_rank(self.workers, worker)
+                .is_ok()
+    }
+
+    fn cache(&self, worker: WorkerWithDpRank) -> WorkerCacheData {
+        worker_input_row(
+            self.request,
+            worker,
+            None,
+            WorkerInputs::CACHE,
+            |_, device| device,
+        )
+        .cache
+    }
+
+    fn preferred_taint_multiplier(&self, worker: WorkerWithDpRank) -> Option<f64> {
+        let constraints = &self.request.routing_constraints;
+        if constraints.preferred_taints.is_empty() || self.eligibility.pinned_worker().is_some() {
+            return None;
+        }
+        constraints.preferred_taint_multiplier(self.workers.get(&worker.worker_id)?.taints())
+    }
+
+    fn kv_copy(&self, worker: WorkerWithDpRank) -> Option<WorkerCopyInput> {
+        self.kv_transfer_input(worker, self.workers.get(&worker.worker_id)?)
+    }
+
+    fn best_cached_tokens(&self) -> u32 {
+        if !self.tracked {
+            return 0;
+        }
+        if let Some(pin) = self.eligibility.pinned_worker() {
+            return raw_cached_tokens_column(
+                self.request.raw_cached_tokens_for(pin, self.block_size),
+            );
+        }
+        raw_cached_tokens_column(best_eligible_raw_cached_tokens(
+            self.workers,
+            self.request,
+            self.eligibility,
+            0,
+            self.block_size,
+        ))
     }
 
     fn capacity(&self, worker: WorkerWithDpRank) -> WorkerCapacity {
@@ -1142,6 +1260,7 @@ mod cache_reuse_tests {
         assert_eq!(raw_cached_tokens[&first], 48);
         assert_eq!(raw_cached_tokens[&second], 96);
         assert_eq!(source.max_raw_cached_tokens(), Some(96));
+        assert_eq!(source.best_cached_tokens(), 96);
         let result = selection_result(&request, first, 16, source.max_raw_cached_tokens(), None);
         assert_eq!(result.max_raw_cached_tokens, Some(96));
         assert_eq!(result.selected_raw_cached_tokens, Some(48));
@@ -1170,6 +1289,7 @@ mod cache_reuse_tests {
         // Untracked requests never read the tier blocks, so the column stays zero.
         assert_eq!(raw_cached_tokens, Some(0));
         assert_eq!(source.max_raw_cached_tokens(), None);
+        assert_eq!(source.best_cached_tokens(), 0);
         let result = selection_result(&request, worker, 16, source.max_raw_cached_tokens(), None);
         assert_eq!(result.max_raw_cached_tokens, None);
         assert_eq!(result.selected_raw_cached_tokens, None);

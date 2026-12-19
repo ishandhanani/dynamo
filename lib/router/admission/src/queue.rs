@@ -1240,6 +1240,33 @@ pub struct PolicyQueue<T> {
     credit_before: Vec<usize>,
 }
 
+impl<T: crate::host::QueuedPayload> dynamo_worker_selection::host::AdmissionReader
+    for PolicyQueue<T>
+{
+    fn pending_count(&self) -> usize {
+        self.pending_count()
+    }
+
+    fn iter(&self) -> dynamo_worker_selection::host::QueueEntries<'_> {
+        use dynamo_worker_selection::experimental::selection::QueuedRequest;
+
+        Box::new(self.classes.iter().flat_map(|class| {
+            class.entries().map(move |entry| {
+                let payload = entry.payload();
+                let snapshot = entry.snapshot();
+                QueuedRequest {
+                    info: payload.request_info(),
+                    policy_class: &class.config.name,
+                    enqueued_at: payload.enqueued_at().into_std(),
+                    deadline: payload.deadline().map(Instant::into_std),
+                    cached_tokens: snapshot.cached_tokens,
+                    scheduling_cost_tokens: snapshot.scheduling_cost_tokens,
+                }
+            })
+        }))
+    }
+}
+
 impl<T> PolicyQueue<T> {
     /// A queue that expires only explicit deadlines; class due times order EDF classes but
     /// never expire, even in a class that enables controlled delay. For callers without an

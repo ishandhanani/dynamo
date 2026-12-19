@@ -29,3 +29,6 @@ pub use dynamo_worker_selection::experimental::decode_progress;
 
 /// Persistent pool-state snapshots and custom worker metrics backed by `DataLayer`.
 pub use dynamo_worker_selection::experimental::pool_state;
+
+/// Unified request, worker and router inputs for selection.
+pub use dynamo_worker_selection::experimental::selection;

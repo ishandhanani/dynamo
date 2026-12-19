@@ -32,6 +32,21 @@ impl BlockNodeMetadata {
     }
 }
 
+/// A compressed run of live prompt blocks. Every hash on an edge has the same owners.
+#[derive(Debug)]
+pub struct PromptEdge {
+    /// Index in this snapshot only. Parents precede children.
+    pub parent: Option<usize>,
+    /// Tracking hashes ordered from the parent toward the leaves.
+    pub hashes: Vec<SequenceHash>,
+    /// Number of live requests whose prompt ends here.
+    pub terminal_owners: usize,
+    /// Live requests using this edge, including those ending at descendants.
+    pub references: usize,
+    /// Contribution of each block to the tracker load before rounding.
+    pub block_weight: f64,
+}
+
 /// The compressed prompt tail plus request-local output hashes.
 ///
 /// This type intentionally does not implement `Clone`. New request owners must
@@ -45,6 +60,17 @@ pub(super) struct RequestBlockChain {
 }
 
 impl RequestBlockChain {
+    pub(super) fn tracked_blocks(&self) -> (usize, usize) {
+        (self.prompt_depth, self.output_hashes.len())
+    }
+
+    pub(super) fn prompt_tail(
+        &self,
+        indices: &FxHashMap<CompressedNodeId, usize>,
+    ) -> Option<usize> {
+        self.prompt_tail.map(|id| indices[&id])
+    }
+
     fn new(prompt_tail: Option<CompressedNodeId>, prompt_depth: usize) -> Self {
         Self {
             prompt_tail,
@@ -73,6 +99,29 @@ pub(super) struct BlockTracker {
 }
 
 impl BlockTracker {
+    /// Copy each compressed edge once. Never expose arena keys or recurse on deep paths.
+    pub(super) fn prompt_snapshot(&self) -> (Vec<PromptEdge>, FxHashMap<CompressedNodeId, usize>) {
+        let mut edges = Vec::with_capacity(self.arena.nodes.len());
+        let mut indices = FxHashMap::default();
+        indices.reserve(self.arena.nodes.len());
+        let mut pending: Vec<_> = self.arena.roots.values().map(|&id| (id, None)).collect();
+        while let Some((id, parent)) = pending.pop() {
+            let node = &self.arena.nodes[id];
+            let index = edges.len();
+            indices.insert(id, index);
+            let terminal_owners = node.metadata.terminal_owners as usize;
+            edges.push(PromptEdge {
+                parent,
+                hashes: node.edge.clone(),
+                terminal_owners,
+                references: terminal_owners,
+                block_weight: node.metadata.fraction.unwrap_or(1.0),
+            });
+            pending.extend(node.children.values().map(|&child| (child, Some(index))));
+        }
+        (edges, indices)
+    }
+
     /// Acquire a request terminal and return the first block that became newly
     /// present for this worker.
     ///

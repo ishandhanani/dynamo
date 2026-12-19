@@ -7,6 +7,125 @@ SPDX-License-Identifier: Apache-2.0
 
 Use this example as the build guide for a custom Rust worker-selection policy. It covers the full path from `WorkerFilter`, `WorkerScorer`, and `WorkerPicker` implementations to a linked Python frontend or standalone Endpoint Picker Provider (EPP).
 
+## Selection Inputs (Experimental)
+
+For a runnable example using all five router sources, select [`prefix-shortlist`](prefix-shortlist/src/lib.rs) with [its policy file](prefix-shortlist/policy.yaml). The example uses the catalog build described below. It takes no parameters.
+
+1. Count waiting requests pinned to each rank. Scan eligible ranks and retain two with the fewest active plus pinned requests. Prefer more device hits on ties, then the lower rank ID. An unobserved load ranks last.
+2. Skip index lookups for ranks already busier than both finalists. If the finalists have equal load, add one point per device hit and one per block shared with an active prompt. This heuristic values both avoided prefill work and reduced slot usage. Only these two ranks need live prompt reads.
+3. Break remaining ties using the lower `est_wait_ms` worker metric, then the lower rank ID. Publish a finite, nonnegative estimate with a Unix millisecond timestamp. Samples older than one second and missing values lose to fresh estimates.
+
+Missing queue, index or tracker data contributes zero to its respective count. The program scans the queue and eligible ranks once per decision. The two-rank limit can miss a better active prefix elsewhere. The [scheduler test](prefix-shortlist/src/tests.rs) changes each input independently. The [benchmark](prefix-shortlist/benches/selection.rs) isolates standalone selection with precomputed loads and device matches.
+
+### Prefer hits on idle ranks
+
+This program prefers the largest device cache hit on an idle rank. For requests with a deadline, it also accepts ranks with one active request. If no hit qualifies, it takes the first eligible rank that meets the same load limit.
+
+```rust
+use dynamo_kv_router::plugins::experimental::selection::{
+    RequestInputs, RouterInputs, SelectionInputs, SelectionInputView, SelectionProgram,
+};
+use dynamo_kv_router::plugins::worker_selection::*;
+
+struct PreferHits;
+
+impl SelectionProgram for PreferHits {
+    fn required_inputs(&self) -> SelectionInputs {
+        SelectionInputs::default()
+            .request(RequestInputs::DEADLINE)
+            .worker(WorkerInputs::ACTIVE_REQUESTS)
+            .router(RouterInputs::OVERLAP_SCORES)
+    }
+
+    fn select(
+        &mut self,
+        inputs: SelectionInputView<'_>,
+    ) -> Result<Option<WorkerWithDpRank>, WorkerSelectionPolicyError> {
+        let limit = usize::from(inputs.request().deadline().is_some());
+        let workers = inputs.workers();
+        let accepts = |count: Option<usize>| count.is_some_and(|n| n <= limit);
+        let best = inputs.router().indexer().and_then(|index| {
+            index.device()
+                .filter(|&(id, _)| {
+                    workers.get(id).is_some_and(|rank| accepts(rank.active_requests()))
+                })
+                .max_by_key(|&(_, blocks)| blocks)
+                .map(|(id, _)| id)
+        });
+        Ok(best.or_else(|| workers.find(|rank| accepts(rank.active_requests()))))
+    }
+}
+```
+
+Build with `WorkerSelectionPolicy::from_program("decode", PreferHits)`. Returning `Ok(None)` declines all candidates. The scheduler validates the choice and owns booking. A selection can be advisory or fail before booking.
+
+`active_requests()` uses the scheduler fallback for unseen ranks. To require an observation, declare `RouterInputs::LOAD_READER` and use `inputs.router().load_reader()?.get(id)` inside an Option-returning closure. A sparse traversal can reduce the ranks the plugin inspects. Preparing the router’s signals can still require pool-wide work.
+
+For one shortlisted rank, use `inputs.router().indexer()?.get(rank)?` in a helper that returns `Option`. The result reports unweighted block counts through `device()`, `host_pinned()` and `disk()`. Disk includes external storage. The lookup returns `None` for excluded ranks and ranks without a positive match. It reads the existing result for this prompt without querying the index again.
+
+To shortlist a rank using sampled load, declare `.router(RouterInputs::POOL_STATE)` in `required_inputs()`. This helper skips missing samples and checks eligibility against the current request. Fall back to the regular policy if it returns `None`.
+
+```rust
+fn sampled_idle(inputs: SelectionInputView<'_>) -> Option<WorkerWithDpRank> {
+    let pool = inputs.router().pool_state()?;
+    inputs.workers().find(|rank| {
+        pool.get(rank.worker())
+            .and_then(|row| row.load())
+            .is_some_and(|load| load.active_requests == 0)
+    })
+}
+```
+
+The DataLayer view at `inputs.router()` combines the pinned partition snapshot with on-demand reads of scheduler state. Declaring `POOL_STATE` also enables `rank.worker_metric_by_name("sm_utilization")` with the `WorkerMetrics` trait from `plugins::experimental::pool_state`. The metric must be published by a source.
+
+The scheduler pins the same partition snapshot for every declaring stage. A filter, scorer or picker reads it through `request.router().pool_state()`. The 100 ms load sampler can miss recent bookings. For continuous computation, import `plugins::experimental::pool_state::PoolStateContext` and retain `context.pool_state()` in the policy factory. A background task can seed its own state with `latest()` and refresh it with `changed().await`. Updates can coalesce, so compute from the latest snapshot.
+
+For a shortlisted rank, declare `.request(RequestInputs::SEQUENCE_HASHES).router(RouterInputs::SLOT_TRACKER)`. This helper returns the number of incoming blocks that would become active on the rank. It uses the slot tracker's prompt trie and skips a full rank snapshot.
+
+```rust
+fn incremental_blocks(inputs: SelectionInputView<'_>, rank: WorkerWithDpRank) -> Option<usize> {
+    let hashes = inputs.request().sequence_hashes()?;
+    inputs.router().slot_tracker()?.additional_active_blocks(rank, hashes)
+}
+```
+
+Use `inputs.router().slot_tracker()?.inflight_request(rank, id)` for one booking's progress. To inspect ownership across requests, take one owned snapshot and count each shared prompt block once.
+
+```rust
+fn shared_prompt_blocks(inputs: SelectionInputView<'_>, rank: WorkerWithDpRank) -> Option<usize> {
+    let slots = inputs.router().slot_tracker()?.slot_snapshot(rank)?;
+    Some(slots.prompt_edges.iter()
+        .filter(|edge| edge.references > 1)
+        .map(|edge| edge.hashes.len())
+        .sum())
+}
+```
+
+Active sharing and cache residency answer different questions. A cached prompt with no active requests can still add its full length to the active footprint. These reads can also be newer than the scheduler's load projection.
+
+For queue-aware decisions, declare `RouterInputs::QUEUE` and `RouterInputs::INFLIGHT_REQUESTS`. The following helper checks whether any waiting request has an earlier deadline, then estimates the remaining output for one shortlisted rank. It returns `None` when a required estimate is missing. Expected output is a prediction and the calculation saturates at zero.
+
+```rust
+fn remaining_if_urgent(inputs: SelectionInputView<'_>, id: WorkerWithDpRank) -> Option<usize> {
+    let deadline = inputs.request().deadline()?;
+    let router = inputs.router();
+    let queue = router.queue()?;
+    if queue.iter().any(|q| q.deadline.is_some_and(|d| d < deadline)) {
+        return None;
+    }
+
+    let mut remaining = 0usize;
+    for booking in router.slot_tracker()?.inflight_snapshot(id)? {
+        let expected = booking.expected_output_tokens? as usize;
+        let generated = if booking.prefill_completed { booking.generated_tokens? } else { 0 };
+        remaining = remaining.saturating_add(expected.saturating_sub(generated));
+    }
+    Some(remaining)
+}
+```
+
+Read the queue once per decision if comparing several ranks. Each `inflight_snapshot` copies a single rank's bookings under a tracker read lock. The returned vector is owned by the plugin, so the lock is released before the loop starts.
+
 ## What You Are Building
 
 ```text
@@ -61,6 +180,7 @@ for fields and missing-data behavior.
 | `simple-filter-score-pick` | One filter, one scorer, and one picker show the complete policy flow |
 | `disagg-filter-score-pick` | Prefill and decode workers each need the complete policy flow |
 | `simple-stacked-score-pick` | Multiple scorer costs compose before one picker runs |
+| [`prefix-shortlist`](prefix-shortlist/src/lib.rs) | One selection program combines queue, load, prefix matches, live slot tracking and worker metrics |
 | [`adaptive-imbalance`](adaptive-imbalance/README.md) | Adaptive routing policy that uses a control loop on pool-level load imbalance to adjust the cost-function weights at runtime |
 
 The `simple-filter-score-pick` policy filters on minimum device overlap and scores active requests above the least-loaded worker. Its picker normally selects the lowest cost. Tool-result turns select the worker with the most device overlap through `info().session_context().input_trigger()`.
@@ -230,6 +350,7 @@ cargo test \
   -p dynamo-custom-policy-example-simple-filter-score-pick \
   -p dynamo-custom-policy-example-disagg-filter-score-pick \
   -p dynamo-custom-policy-example-simple-stacked-score-pick \
+  -p dynamo-custom-policy-example-prefix-shortlist \
   -p dynamo-custom-policy-example-adaptive-imbalance \
   -p dynamo-custom-policy-example-catalog
 cargo build -p dynamo-custom-policy-example-epp

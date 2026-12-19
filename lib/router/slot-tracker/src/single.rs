@@ -26,7 +26,7 @@ use tokio::time::Instant;
 #[cfg(test)]
 use rustc_hash::FxHashSet;
 
-use super::block_tracker::{BlockTracker, RequestBlockChain};
+use super::block_tracker::{BlockTracker, PromptEdge, RequestBlockChain};
 use super::prefill_tracker::{PrefillLoadState, PrefillLoadTracker};
 use super::prompt_registry::WorkerLoadSnapshot;
 use crate::decode_progress::{DecodeProgressAggregate, DecodeProgressUpdate, Observation};
@@ -46,6 +46,38 @@ const CHECK_EXPIRY_FREQUENCY: Duration = Duration::from_secs(30);
 // TODO: use the common request_id if it exists in the repo
 pub type RequestId = String;
 
+/// Owned snapshot of one tracked booking. Block counts describe tracked chains,
+/// not exclusive physical allocations. Missing output observations stay absent.
+#[derive(Debug)]
+pub struct InflightRequest {
+    pub request_id: RequestId,
+    pub started_at: std::time::Instant,
+    pub prompt_blocks: usize,
+    pub output_blocks: usize,
+    pub expected_output_tokens: Option<u32>,
+    pub prefill_completed: bool,
+    pub generated_tokens: Option<usize>,
+}
+
+/// One tracked request and its position in the snapshot's compressed prompt forest.
+#[derive(Debug)]
+pub struct TrackedSequence {
+    pub request: InflightRequest,
+    /// Index of the final edge, absent for an empty or untracked prompt.
+    pub prompt_tail: Option<usize>,
+}
+
+/// Owned active bookkeeping for one rank at one instant. Independent of KV residency.
+#[derive(Debug)]
+pub struct SlotSnapshot {
+    pub sequences: Vec<TrackedSequence>,
+    pub prompt_edges: Vec<PromptEdge>,
+    /// Rounded, weighted tracker footprint including tracked output blocks.
+    pub active_blocks: usize,
+    /// Modeled remaining prefill work at the time of the read.
+    pub active_prefill_tokens: usize,
+}
+
 #[derive(Debug)]
 pub(super) struct RequestState {
     blocks: RequestBlockChain,
@@ -53,6 +85,24 @@ pub(super) struct RequestState {
     expected_output_tokens: Option<u32>,
     prefill_completed: bool,
     decode_progress: Option<Box<Observation>>,
+}
+
+impl RequestState {
+    fn snapshot(&self, id: &str) -> InflightRequest {
+        let (prompt_blocks, output_blocks) = self.blocks.tracked_blocks();
+        InflightRequest {
+            request_id: id.to_owned(),
+            started_at: self.started_at.into_std(),
+            prompt_blocks,
+            output_blocks,
+            expected_output_tokens: self.expected_output_tokens,
+            prefill_completed: self.prefill_completed,
+            generated_tokens: self
+                .decode_progress
+                .as_deref()
+                .and_then(|o| o.generated_tokens()),
+        }
+    }
 }
 
 /// What marking a request's prefill complete changed.
@@ -403,6 +453,35 @@ impl ActiveSequences {
         outcome
     }
 
+    pub(super) fn inflight_request(&self, id: &str) -> Option<InflightRequest> {
+        self.requests.get(id).map(|state| state.snapshot(id))
+    }
+
+    pub(super) fn inflight_snapshot(&self) -> Vec<InflightRequest> {
+        self.requests
+            .iter()
+            .map(|(id, state)| state.snapshot(id))
+            .collect()
+    }
+
+    pub(super) fn slot_snapshot(&self) -> SlotSnapshot {
+        let (prompt_edges, indices) = self.blocks.prompt_snapshot();
+        let sequences = self
+            .requests
+            .iter()
+            .map(|(id, state)| TrackedSequence {
+                request: state.snapshot(id),
+                prompt_tail: state.blocks.prompt_tail(&indices),
+            })
+            .collect();
+        SlotSnapshot {
+            sequences,
+            prompt_edges,
+            active_blocks: self.active_blocks(),
+            active_prefill_tokens: self.prefill.snapshot().active_tokens_at(Instant::now()),
+        }
+    }
+
     pub(super) fn decode_progress_summary(&self) -> Option<crate::decode_progress::DecodeProgress> {
         if self.prefill_requests != 0 {
             return None;
@@ -523,6 +602,37 @@ mod tests {
                 remove_from: 0,
             }]
         );
+    }
+
+    #[test]
+    fn inflight_snapshot_survives_progress_and_release() {
+        let mut tracker = ActiveSequences::new(4);
+        let now = Instant::now();
+        let id = String::from("active");
+        tracker.add_request_with_prefill_tracking(
+            id.clone(),
+            Some(vec![3, 4]),
+            Some(40),
+            true,
+            tracking_hint(8),
+            now,
+        );
+        let before = tracker.inflight_snapshot();
+        tracker.mark_prefill_completed(&id, now);
+        tracker.add_output_blocks(&id, 1, None);
+        tracker.observe_decode_progress(&id, DecodeProgressUpdate::observed(40, 5));
+        let after = tracker.inflight_snapshot();
+        tracker.free(&id, now).unwrap();
+        assert!(tracker.inflight_snapshot().is_empty());
+        assert!(!before[0].prefill_completed);
+        assert_eq!(before[0].generated_tokens, None);
+        assert_eq!(before[0].output_blocks, 0);
+        assert_eq!(after[0].request_id, id);
+        assert!(after[0].prefill_completed);
+        assert_eq!(after[0].prompt_blocks, 2);
+        assert_eq!(after[0].output_blocks, 1);
+        assert_eq!(after[0].generated_tokens, Some(5));
+        assert_eq!(after[0].expected_output_tokens, Some(40));
     }
 
     #[test]

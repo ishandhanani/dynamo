@@ -287,7 +287,7 @@ struct SharedCore {
     replica: RwLock<Option<StateSyncHandle<DataLayerDelta>>>,
 }
 
-/// Entry point for constructing a paired [`DataLayerWriter`] and [`PoolStateHandle`].
+/// Bind decision-scoped reads or create a paired [`DataLayerWriter`] and [`PoolStateHandle`].
 pub struct DataLayer;
 
 impl DataLayer {

@@ -147,6 +147,20 @@ struct QueuedRequest {
     gate_backend_priority: Cell<Option<i32>>,
 }
 
+impl dynamo_admission::host::QueuedPayload for QueuedRequest {
+    fn request_info(&self) -> dynamo_worker_selection::RequestInfo<'_> {
+        request_info_of(&self.request, self.request.pinned_worker)
+    }
+
+    fn enqueued_at(&self) -> Instant {
+        self.enqueue_at
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.due_at
+    }
+}
+
 impl QueuedRequest {
     fn dispatch_head<'a>(&'a self, policy_class: &'a str) -> DispatchHead<'a> {
         dispatch_head_of(&self.request, policy_class, self.enqueue_at)
@@ -541,7 +555,7 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     /// that declared RESIDENT_BLOCKS.
     resident_blocks: Arc<OnceLock<ResidentBlockCountsHandle>>,
     /// The partition's DataLayer pool-state handle, installed once by the host for a policy
-    /// that declared WORKER_METRICS.
+    /// that declared WORKER_METRICS or POOL_STATE.
     pool_state: Arc<OnceLock<dynamo_router_data_layer::PoolStateHandle>>,
     reject_thresholds: Option<RejectThresholdsProvider>,
     /// The request classifier's dispatch gate, installed once by the host.
@@ -584,7 +598,7 @@ pub struct SchedulerQueue<
     /// that declared RESIDENT_BLOCKS.
     resident_blocks: Arc<OnceLock<ResidentBlockCountsHandle>>,
     /// The partition's DataLayer pool-state handle, installed once by the host for a policy
-    /// that declared WORKER_METRICS.
+    /// that declared WORKER_METRICS or POOL_STATE.
     pool_state: Arc<OnceLock<dynamo_router_data_layer::PoolStateHandle>>,
     reject_thresholds: Option<RejectThresholdsProvider>,
     /// Read by callers to project their request's load before the actor selects.
@@ -881,7 +895,7 @@ impl<
     }
 
     /// Lend the partition's DataLayer pool-state handle to selections for a policy that
-    /// declared `WorkerInputs::WORKER_METRICS`.
+    /// declared `WorkerInputs::WORKER_METRICS` or `RouterInputs::POOL_STATE`.
     pub fn set_pool_state(&self, handle: dynamo_router_data_layer::PoolStateHandle) -> bool {
         self.pool_state.set(handle).is_ok()
     }
@@ -2205,6 +2219,149 @@ mod tests {
         ));
 
         (queue, slots)
+    }
+
+    #[tokio::test]
+    async fn program_sees_the_admission_context_and_distinguishes_probes() {
+        use dynamo_worker_selection::experimental::selection::{
+            RequestInputs, RouterInputs, SelectionInputView, SelectionInputs, SelectionProgram,
+        };
+        use dynamo_worker_selection::{WorkerSelectionPolicy, WorkerSelectionPolicyError};
+
+        struct Inspect {
+            deadline: Instant,
+            class: String,
+        }
+
+        impl SelectionProgram for Inspect {
+            fn required_inputs(&self) -> SelectionInputs {
+                SelectionInputs::default()
+                    .request(RequestInputs::SEQUENCE_HASHES | RequestInputs::POLICY_CLASS)
+                    .request(RequestInputs::DEADLINE | RequestInputs::TRACKING)
+                    .router(RouterInputs::QUEUE | RouterInputs::SLOT_TRACKER)
+            }
+
+            fn select(
+                &mut self,
+                inputs: SelectionInputView<'_>,
+            ) -> Result<Option<WorkerWithDpRank>, WorkerSelectionPolicyError> {
+                let queue = inputs.router().queue().unwrap();
+                assert_eq!(queue.pending_count(), 2);
+                let mut parked_requests = queue.into_iter().collect::<Vec<_>>();
+                parked_requests.sort_by_key(|entry| entry.info.pinned_worker());
+                let [parked, pinned] = parked_requests.as_slice() else {
+                    panic!("expected one shared and one pinned request")
+                };
+                assert_eq!(pinned.info.request_id(), Some("pinned"));
+                assert_eq!(
+                    pinned.info.pinned_worker(),
+                    Some(WorkerWithDpRank::from_worker_id(0))
+                );
+                assert_eq!(pinned.deadline, None);
+                assert_eq!(pinned.cached_tokens, 16);
+                assert_eq!(pinned.scheduling_cost_tokens, 16);
+                assert_eq!(pinned.policy_class, self.class);
+                assert_eq!(parked.info.request_id(), Some("parked"));
+                assert_eq!(parked.info.isl_tokens(), 48);
+                assert_eq!(parked.policy_class, self.class);
+                assert_eq!(parked.deadline, Some(self.deadline.into_std()));
+                assert_eq!(parked.scheduling_cost_tokens, 48);
+                let rank = inputs.workers().iter().next().unwrap().worker();
+                let tracker = inputs.router().slot_tracker().unwrap();
+                assert!(
+                    tracker
+                        .inflight_snapshot(WorkerWithDpRank::new(rank.worker_id, 99))
+                        .is_none()
+                );
+                let invalid = WorkerWithDpRank::new(rank.worker_id, 99);
+                assert!(tracker.slot_snapshot(invalid).is_none());
+                assert_eq!(tracker.additional_active_blocks(invalid, &[17]), None);
+                assert_eq!(tracker.additional_active_blocks(rank, &[]), Some(0));
+                let slots = tracker.slot_snapshot(rank).unwrap();
+                let live = tracker.inflight_snapshot(rank).unwrap();
+                let request = inputs.request();
+                if request.info().request_id() == Some("after") {
+                    assert_eq!(live.len(), 1);
+                    assert_eq!(live[0].request_id, "book");
+                    assert_eq!(live[0].prompt_blocks, 2);
+                    assert_eq!(
+                        tracker.additional_active_blocks(rank, &[17, 23, 29]),
+                        Some(1)
+                    );
+                    assert_eq!(tracker.additional_active_blocks(rank, &[17, 31]), Some(1));
+                    assert_eq!(
+                        tracker
+                            .inflight_request(rank, "book")
+                            .unwrap()
+                            .prompt_blocks,
+                        2
+                    );
+                    assert_eq!(slots.active_blocks, 2);
+                    assert_eq!(slots.sequences[0].request.request_id, "book");
+                    assert_eq!(slots.prompt_edges[0].hashes, [17, 23]);
+                    return Ok(Some(rank));
+                }
+                assert!(live.is_empty());
+                assert!(slots.sequences.is_empty());
+                assert_eq!(tracker.additional_active_blocks(rank, &[17, 23]), Some(2));
+                if request.info().request_id() == Some("probe") {
+                    assert_eq!(request.is_advisory(), Some(true));
+                    assert_eq!(request.deadline(), None);
+                    assert_eq!(request.sequence_hashes(), None);
+                } else {
+                    assert_eq!(request.is_advisory(), Some(false));
+                    assert_eq!(request.is_tracked(), Some(true));
+                    assert_eq!(request.policy_class(), Some(self.class.as_str()));
+                    assert_eq!(request.deadline(), Some(self.deadline.into_std()));
+                    assert_eq!(request.sequence_hashes(), Some([17, 23].as_slice()));
+                }
+                Ok(inputs.workers().find(|_| true))
+            }
+        }
+
+        let (queue, slots) = make_queue(1, 16, 64, None);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let policy = WorkerSelectionPolicy::from_program(
+            "test",
+            Inspect {
+                deadline,
+                class: queue.profile.class(0).name.clone(),
+            },
+        )
+        .unwrap();
+        let mut actor = actor_with_selector_for_test(&queue, &slots, policy);
+        let (parked, _waiting) = make_request("parked", 48);
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&parked, Instant::now(), None)
+            .unwrap();
+        metadata.due_at = Some(deadline);
+        assert!(actor.handle_enqueue(parked, None, None, None, None, None, metadata, None));
+        let (mut pinned, _pinned_waiting) = make_request("pinned", 32);
+        pinned.pinned_worker = Some(WorkerWithDpRank::from_worker_id(0));
+        let mut pinned_metadata = queue
+            .default_queue_metadata_with_refresh(&pinned, Instant::now(), None)
+            .unwrap();
+        pinned_metadata.snapshot = QueueSnapshot::new(32, 16);
+        assert!(actor.handle_enqueue(pinned, None, None, None, None, None, pinned_metadata, None));
+        let (probe, _reply) = make_request("probe", 16);
+        actor
+            .select_without_admission_inner_with_refresh(probe, Instant::now(), None)
+            .unwrap();
+        let (mut request, _reply) = make_request("book", 32);
+        request.token_seq = Some(vec![17, 23]);
+        assert_eq!(
+            actor.admit_one(
+                AdmissionContext::untracked(0, Some(deadline)),
+                request,
+                Instant::now(),
+                None
+            ),
+            Admission::Booked
+        );
+        let (after, _reply) = make_request("after", 16);
+        actor
+            .select_without_admission_inner_with_refresh(after, Instant::now(), None)
+            .unwrap();
     }
 
     fn make_request(
@@ -3793,15 +3950,19 @@ mod tests {
             WorkerInputView, WorkerPicker, WorkerSelectionPolicy, WorkerSelectionRequest,
         };
 
+        use dynamo_worker_selection::experimental::selection::{RouterInputs, SelectionInputs};
+
         struct ProgressPicker;
         impl WorkerPicker for ProgressPicker {
-            fn required_worker_inputs(&self) -> WorkerInputs {
-                WorkerInputs::DECODE_PROGRESS
+            fn required_inputs(&self) -> SelectionInputs {
+                SelectionInputs::default()
+                    .worker(WorkerInputs::DECODE_PROGRESS)
+                    .router(RouterInputs::INFLIGHT_REQUESTS | RouterInputs::QUEUE)
             }
 
             fn pick(
                 &self,
-                _request: &WorkerSelectionRequest<'_>,
+                request: &WorkerSelectionRequest<'_>,
                 input: WorkerInputView<'_>,
             ) -> Result<usize, dynamo_worker_selection::host::WorkerSelectionPolicyError>
             {
@@ -3811,6 +3972,23 @@ mod tests {
                     .iter()
                     .position(|row| row.worker().worker_id == 0)
                     .unwrap();
+                let rank = input.candidates()[row].worker();
+                let tracker = request.router().slot_tracker().unwrap();
+                let live = tracker.inflight_snapshot(rank).unwrap();
+                assert_eq!(live.len(), 1);
+                assert_eq!(live[0].request_id, "background");
+
+                assert_eq!(
+                    tracker
+                        .inflight_request(rank, "background")
+                        .unwrap()
+                        .generated_tokens,
+                    Some(80)
+                );
+                assert!(tracker.slot_snapshot(rank).is_none());
+                assert!(tracker.additional_active_blocks(rank, &[1]).is_none());
+                assert_eq!(live[0].generated_tokens, Some(80));
+                assert_eq!(request.router().queue().unwrap().iter().count(), 0);
                 assert_eq!(
                     input.decode_progress(row).unwrap().remaining_token_budget(),
                     48
