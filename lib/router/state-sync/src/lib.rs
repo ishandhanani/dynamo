@@ -26,6 +26,8 @@ pub mod indexer;
 pub mod load;
 pub mod membership;
 pub mod metrics;
+#[cfg(feature = "redis")]
+pub mod redis;
 pub mod replica_bus;
 pub mod runtime_configs;
 pub mod sequence;
