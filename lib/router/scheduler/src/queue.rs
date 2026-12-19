@@ -540,6 +540,9 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     /// The partition's live resident block counts, installed once by the host for a policy
     /// that declared RESIDENT_BLOCKS.
     resident_blocks: Arc<OnceLock<ResidentBlockCountsHandle>>,
+    /// The partition's DataLayer pool-state handle, installed once by the host for a policy
+    /// that declared WORKER_METRICS.
+    pool_state: Arc<OnceLock<dynamo_router_data_layer::PoolStateHandle>>,
     reject_thresholds: Option<RejectThresholdsProvider>,
     /// The request classifier's dispatch gate, installed once by the host.
     dispatch_gate: Arc<OnceLock<Arc<dyn DispatchGate>>>,
@@ -580,6 +583,9 @@ pub struct SchedulerQueue<
     /// The partition's live resident block counts, installed once by the host for a policy
     /// that declared RESIDENT_BLOCKS.
     resident_blocks: Arc<OnceLock<ResidentBlockCountsHandle>>,
+    /// The partition's DataLayer pool-state handle, installed once by the host for a policy
+    /// that declared WORKER_METRICS.
+    pool_state: Arc<OnceLock<dynamo_router_data_layer::PoolStateHandle>>,
     reject_thresholds: Option<RejectThresholdsProvider>,
     /// Read by callers to project their request's load before the actor selects.
     slots: Arc<ActiveSequencesMultiWorker<P>>,
@@ -711,6 +717,7 @@ impl<
         let non_max_overlap_selection_observer = Arc::new(OnceLock::new());
         let selection_trace = Arc::new(OnceLock::new());
         let resident_blocks = Arc::new(OnceLock::new());
+        let pool_state = Arc::new(OnceLock::new());
         let dispatch_gate = Arc::new(OnceLock::new());
         let start_time = Instant::now();
         // The actor always listens for wakes: a dispatch gate installed later holds heads even
@@ -790,6 +797,7 @@ impl<
             non_max_overlap_selection_observer: Arc::clone(&non_max_overlap_selection_observer),
             selection_trace: Arc::clone(&selection_trace),
             resident_blocks: Arc::clone(&resident_blocks),
+            pool_state: Arc::clone(&pool_state),
             reject_thresholds: reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&dispatch_gate),
             gate_recheck_at: None,
@@ -814,6 +822,7 @@ impl<
             non_max_overlap_selection_observer,
             selection_trace,
             resident_blocks,
+            pool_state,
             reject_thresholds,
             slots: caller_slots,
             actor_writes,
@@ -869,6 +878,12 @@ impl<
     /// Returns `false` when counts are already installed.
     pub fn set_resident_block_counts(&self, counts: ResidentBlockCountsHandle) -> bool {
         self.resident_blocks.set(counts).is_ok()
+    }
+
+    /// Lend the partition's DataLayer pool-state handle to selections for a policy that
+    /// declared `WorkerInputs::WORKER_METRICS`.
+    pub fn set_pool_state(&self, handle: dynamo_router_data_layer::PoolStateHandle) -> bool {
+        self.pool_state.set(handle).is_ok()
     }
 
     /// Enqueue a new request through the router-owned policy queue.
@@ -1199,8 +1214,8 @@ impl<
 
     /// Select a worker from current scheduler state without entering admission.
     ///
-    /// This is for advisory policy probes that must not wait in the router
-    /// queue and must not book active scheduler state.
+    /// Both probes and selections used to route without tracking can bypass the
+    /// queue and leave scheduler capacity unchanged.
     pub async fn select_without_admission(
         &self,
         request: SchedulingRequest,
@@ -2304,6 +2319,47 @@ mod tests {
                 .position(|candidate| candidate.worker() == self.target)
                 .unwrap())
         }
+    }
+
+    /// Records whether each selection reaches the policy as a preview.
+    struct RecordPreview(Arc<std::sync::Mutex<Vec<bool>>>);
+
+    impl dynamo_worker_selection::WorkerPicker for RecordPreview {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::NONE
+        }
+
+        fn pick(
+            &self,
+            request: &dynamo_worker_selection::WorkerSelectionRequest<'_>,
+            _input: dynamo_worker_selection::WorkerInputView<'_>,
+        ) -> Result<usize, dynamo_worker_selection::WorkerSelectionPolicyError> {
+            self.0.lock().unwrap().push(request.is_preview());
+            Ok(0)
+        }
+    }
+
+    /// Probes are previews. Selections used for routing can update policy state with or
+    /// without admission.
+    #[tokio::test]
+    async fn only_explicit_previews_reach_the_policy_as_previews() {
+        let previews = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy = dynamo_worker_selection::WorkerSelectionPolicy::new(
+            "test",
+            vec![],
+            Box::new(RecordPreview(Arc::clone(&previews))),
+        );
+        let (queue, _slots) = make_queue_with_custom_selector(2, 16, 64, None, policy);
+        let (mut probe, _probe_rx) = make_request("probe", 64);
+        probe.mode = ScheduleMode::Preview { request_id: None };
+        queue.select_without_admission(probe).await.unwrap();
+        let (mut unbooked, _unbooked_rx) = make_request("unbooked", 64);
+        unbooked.mode = ScheduleMode::QueryOnly { request_id: None };
+        queue.select_without_admission(unbooked).await.unwrap();
+        let (admitted, admitted_rx) = make_request("admitted", 64);
+        queue.enqueue(admitted).await;
+        admitted_rx.await.unwrap().unwrap();
+        assert_eq!(*previews.lock().unwrap(), [true, false, false]);
     }
 
     /// Picks the worker with the fewest active requests, read as the picker's own input;
@@ -3636,6 +3692,7 @@ mod tests {
             ),
             selection_trace: Arc::clone(&queue.selection_trace),
             resident_blocks: Arc::clone(&queue.resident_blocks),
+            pool_state: Arc::clone(&queue.pool_state),
             reject_thresholds: queue.reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&queue.dispatch_gate),
             gate_recheck_at: None,
@@ -3770,14 +3827,21 @@ mod tests {
         assert!(turn_prepared.take_for(arrival, false).is_none());
     }
 
+    #[rstest::rstest]
+    #[case::decoders_only(false)]
+    #[case::prefilling_sibling(true)]
     #[tokio::test]
-    async fn prepared_rows_read_decode_progress_at_actor_selection() {
-        use dynamo_slot_tracker::host::DecodeProgressUpdate;
+    async fn prepared_rows_read_decode_progress_at_actor_selection(
+        #[case] prefilling_sibling: bool,
+    ) {
+        use dynamo_slot_tracker::host::{DecodeProgressUpdate, SequenceRequest};
         use dynamo_worker_selection::{
             WorkerInputView, WorkerPicker, WorkerSelectionPolicy, WorkerSelectionRequest,
         };
 
-        struct ProgressPicker;
+        struct ProgressPicker {
+            prefilling_sibling: bool,
+        }
         impl WorkerPicker for ProgressPicker {
             fn required_worker_inputs(&self) -> WorkerInputs {
                 WorkerInputs::DECODE_PROGRESS
@@ -3795,10 +3859,20 @@ mod tests {
                     .iter()
                     .position(|row| row.worker().worker_id == 0)
                     .unwrap();
+                let expected_budget = 7 * 120 + 48;
+                let complete = input.decode_progress(row);
+                if self.prefilling_sibling {
+                    assert!(complete.is_none());
+                } else {
+                    assert_eq!(complete.unwrap().remaining_token_budget(), expected_budget);
+                }
+                let partial = input.partial_decode_progress(row).unwrap();
+                assert_eq!(partial.observed_requests(), 8);
                 assert_eq!(
-                    input.decode_progress(row).unwrap().remaining_token_budget(),
-                    48
+                    partial.unknown_requests(),
+                    usize::from(self.prefilling_sibling)
                 );
+                assert_eq!(partial.observed_remaining_token_budget(), expected_budget);
                 Ok(input
                     .candidates()
                     .iter()
@@ -3808,42 +3882,59 @@ mod tests {
         }
         let prepared_selections = Arc::new(AtomicUsize::new(0));
         let policy = || CountingPreparedPolicy {
-            inner: WorkerSelectionPolicy::new("test", vec![], Box::new(ProgressPicker)),
+            inner: WorkerSelectionPolicy::new(
+                "test",
+                vec![],
+                Box::new(ProgressPicker { prefilling_sibling }),
+            ),
             prepared_selections: Arc::clone(&prepared_selections),
         };
         let (queue, slots) = make_queue_with_custom_selector(2, 16, 64, None, policy());
         let mut actor = actor_with_selector_for_test(&queue, &slots, policy());
-        let request_id = "background".to_string();
         let worker = WorkerWithDpRank::new(0, 0);
-        let attempt = slots
-            .add_request_if_registered_admitted(
-                dynamo_slot_tracker::host::SequenceRequest {
-                    request_id: request_id.clone(),
-                    token_sequence: None,
-                    expected_output_tokens: None,
-                    track_prefill_tokens: false,
-                    prefill_load_hint: None,
+        let book = |request_id: &str| {
+            slots
+                .add_request_if_registered_admitted(
+                    SequenceRequest {
+                        request_id: request_id.to_owned(),
+                        token_sequence: None,
+                        expected_output_tokens: Some(128),
+                        track_prefill_tokens: false,
+                        prefill_load_hint: None,
+                        worker,
+                    },
+                    Instant::now(),
+                )
+                .unwrap()
+        };
+        let add_decoder = |index| {
+            let request_id = format!("background-{index}");
+            let attempt = book(&request_id);
+            slots
+                .mark_prefill_completed(&request_id, Instant::now())
+                .unwrap();
+            slots
+                .update_output_if_booking(
+                    &request_id,
                     worker,
-                },
-                Instant::now(),
-            )
-            .unwrap();
-        slots
-            .mark_prefill_completed(&request_id, Instant::now())
-            .unwrap();
-        slots
-            .update_output_if_booking(
-                &request_id,
-                worker,
-                attempt,
-                0,
-                None,
-                Some(DecodeProgressUpdate::observed(128, 8)),
-            )
-            .unwrap();
+                    attempt,
+                    0,
+                    None,
+                    Some(DecodeProgressUpdate::observed(128, 8)),
+                )
+                .unwrap();
+            (request_id, attempt)
+        };
+        let (request_id, attempt) = add_decoder(0);
+        for index in 1..8 {
+            add_decoder(index);
+        }
         let (request, mut rx) = make_request("prepared-progress", 16);
         let prepared = queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
+        if prefilling_sibling {
+            book("prefilling-sibling");
+        }
         slots
             .update_output_if_booking(
                 &request_id,

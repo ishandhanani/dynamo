@@ -133,7 +133,7 @@ impl<'a> RequestInfo<'a> {
 /// Holds values, not the request: the kernel builds it once per selection from the
 /// request it owns, so a policy sees exactly the fields the accessors expose.
 pub struct WorkerSelectionRequest<'a> {
-    pub(crate) decode_progress: Option<&'a super::host::DecodeProgressSource<'a>>,
+    pub(crate) decode_progress: Option<&'a dyn super::host::DecodeProgressSource>,
     pub(crate) info: RequestInfo<'a>,
     pub(crate) request_blocks: u64,
     pub(crate) block_size: u32,
@@ -143,6 +143,7 @@ pub struct WorkerSelectionRequest<'a> {
     pub(crate) shared_cache_hits: Option<&'a SharedCacheHits>,
     pub(crate) has_tier_matches: bool,
     pub(crate) resident_blocks: Option<&'a dyn ResidentBlockSource>,
+    pub(crate) pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
     pub(crate) preview: bool,
 }
 
@@ -154,6 +155,8 @@ impl<'a> WorkerSelectionRequest<'a> {
             shared_hits: self.shared_cache_hits,
             has_tier_matches: self.has_tier_matches,
             resident_blocks: self.resident_blocks,
+            pool_snapshot: self.pool_snapshot,
+            metric_rows: None,
         }
     }
 
@@ -200,9 +203,10 @@ impl<'a> WorkerSelectionRequest<'a> {
 
     /// Whether this selection only previews a worker, as a peek does, without routing the
     /// request to it. A picker that keeps state between selections, such as a rotation
-    /// cursor, should read that state without advancing it. Always `false` when the router
-    /// routes with KV state; today only the hosted path, which runs the builtin router-mode
-    /// pickers, sets it.
+    /// cursor or a session binding, should read that state without advancing it. The hosted
+    /// path sets it for a peek, and the KV router sets it for probes such as conditional
+    /// disaggregation's prefill-load check. Selections used to route without booking can
+    /// still update picker state.
     #[inline]
     pub fn is_preview(&self) -> bool {
         self.preview
@@ -226,6 +230,7 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
             shared_cache_hits: None,
             has_tier_matches: false,
             resident_blocks: None,
+            pool_snapshot: None,
             preview: false,
         }
     }
@@ -278,9 +283,18 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
     #[inline]
     fn with_decode_progress(
         mut self,
-        progress: Option<&'a super::host::DecodeProgressSource<'a>>,
+        progress: Option<&'a dyn super::host::DecodeProgressSource>,
     ) -> Self {
         self.decode_progress = progress;
+        self
+    }
+
+    #[inline]
+    fn with_pool_snapshot(
+        mut self,
+        pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    ) -> Self {
+        self.pool_snapshot = pool_snapshot;
         self
     }
 }
