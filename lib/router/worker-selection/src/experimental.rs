@@ -9,3 +9,5 @@
 pub mod decode_progress;
 pub mod pool_state;
 pub mod resident_blocks;
+
+pub mod selection;

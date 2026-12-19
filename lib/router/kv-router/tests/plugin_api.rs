@@ -270,3 +270,186 @@ fn pickers_read_the_hosts_worker_devices() {
         "the host looks up only the rows the picker reads"
     );
 }
+mod unified_inputs {
+    use super::*;
+    use dynamo_kv_router::plugins::experimental::selection::{
+        RequestInputs, RouterInputs, SelectionInputView, SelectionInputs, SelectionProgram,
+        SlotTrackerView,
+    };
+    use dynamo_kv_router::plugins::testing::{CaseWorker, SelectionCase, SelectionCaseError};
+
+    struct Sparse(WorkerWithDpRank);
+
+    impl SelectionProgram for Sparse {
+        fn required_inputs(&self) -> SelectionInputs {
+            SelectionInputs::default()
+                .request(RequestInputs::TRACKING)
+                .worker(WorkerInputs::ACTIVE_REQUESTS)
+                .router(RouterInputs::OVERLAP_SCORES | RouterInputs::LOAD_READER)
+                .router(RouterInputs::QUEUE | RouterInputs::INFLIGHT_REQUESTS)
+                .router(RouterInputs::POOL_STATE | RouterInputs::SLOT_TRACKER)
+        }
+
+        fn select(
+            &mut self,
+            inputs: SelectionInputView<'_>,
+        ) -> Result<Option<WorkerWithDpRank>, WorkerSelectionPolicyError> {
+            let first = WorkerWithDpRank::from_worker_id(1);
+            let other = WorkerWithDpRank::from_worker_id(2);
+            let workers = inputs.workers();
+            let router = inputs.router();
+            assert_eq!(inputs.request().is_tracked(), Some(false));
+            assert!(router.pool_state().is_none());
+            assert!(router.queue().is_none()); // SelectionCase has no queue.
+            let slots: Option<SlotTrackerView<'_>> = router.slot_tracker();
+            assert!(slots.is_none());
+            assert!(workers.eligible(first));
+            assert!(!workers.eligible(other));
+            assert!(!workers.eligible(WorkerWithDpRank::new(1, 1)));
+            let rank = workers.get(first).unwrap();
+            assert!(rank.cache().is_none());
+            assert_eq!(rank.active_requests(), Some(0));
+            assert!(workers.get(other).is_none());
+            assert!(
+                workers
+                    .into_iter()
+                    .all(|rank| workers.eligible(rank.worker()))
+            );
+            let load = router.load_reader().unwrap();
+            assert_eq!(load.get(first).unwrap().active_requests(), 0);
+            assert!(load.get(other).is_none());
+            assert!(load.get(WorkerWithDpRank::from_worker_id(3)).is_none());
+            let overlaps = router.indexer().unwrap();
+            let hits = overlaps.get(first).unwrap();
+            assert_eq!((hits.device(), hits.host_pinned(), hits.disk()), (4, 2, 1));
+            assert!(overlaps.get(other).is_none());
+            assert!(overlaps.get(WorkerWithDpRank::from_worker_id(3)).is_none());
+            assert_eq!(overlaps.device().collect::<Vec<_>>(), [(first, 4)]);
+            assert_eq!(overlaps.host_pinned().collect::<Vec<_>>(), [(first, 2)]);
+            assert_eq!(overlaps.disk().collect::<Vec<_>>(), [(first, 1)]);
+            Ok(Some(self.0))
+        }
+    }
+
+    #[test]
+    fn sparse_reads_and_returned_choices_respect_eligibility() {
+        let first = WorkerWithDpRank::from_worker_id(1);
+        let case = || {
+            SelectionCase::new(160, 16)
+                .worker(
+                    1,
+                    CaseWorker::new()
+                        .active_requests(0)
+                        .device_overlap_blocks(4)
+                        .host_overlap_blocks(2)
+                        .disk_overlap_blocks(1),
+                )
+                .worker(
+                    2,
+                    CaseWorker::new()
+                        .active_requests(1)
+                        .device_overlap_blocks(9),
+                )
+                .worker(3, CaseWorker::new().without_load_observation())
+        };
+        for request in [
+            case().pinned_worker(first),
+            case().allowed_worker_ids([1, 3]),
+        ] {
+            let policy = |rank| WorkerSelectionPolicy::from_program("test", Sparse(rank)).unwrap();
+            let valid = policy(first);
+            assert!(valid.required_worker_inputs().contains(WorkerInputs::CACHE));
+            assert!(!valid.required_worker_inputs().contains(WorkerInputs::LOAD));
+            assert!(valid.candidate_preparer().is_none());
+            assert_eq!(request.select(&valid).unwrap(), first);
+            for invalid in [
+                WorkerWithDpRank::from_worker_id(2),
+                WorkerWithDpRank::new(1, 1),
+            ] {
+                assert!(matches!(
+                    request.select(&policy(invalid)),
+                    Err(SelectionCaseError::Policy(_))
+                ));
+            }
+        }
+    }
+
+    struct Scoped;
+    impl WorkerFilter for Scoped {
+        fn required_inputs(&self) -> SelectionInputs {
+            SelectionInputs::default().request(RequestInputs::TRACKING)
+        }
+
+        fn keep(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            row: WorkerCandidate<'_>,
+        ) -> Result<bool, WorkerSelectionPolicyError> {
+            assert_eq!(request.is_tracked(), Some(false));
+            assert!(request.router().load_reader().is_none());
+            assert!(row.cache().is_none());
+            Ok(true)
+        }
+    }
+
+    impl WorkerScorer for Scoped {
+        fn required_inputs(&self) -> SelectionInputs {
+            SelectionInputs::default()
+                .worker(WorkerInputs::CACHE)
+                .router(RouterInputs::LOAD_READER)
+        }
+
+        fn score(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            workers: WorkerCandidates<'_>,
+            costs: &mut [f64],
+        ) -> Result<(), WorkerSelectionPolicyError> {
+            assert!(request.is_tracked().is_none());
+            assert!(request.router().indexer().is_none());
+            let loads = request.router().load_reader().unwrap();
+            for (row, cost) in workers.iter().zip(costs) {
+                assert!(row.cache().is_some());
+                *cost = loads.get(row.worker()).unwrap().active_requests() as f64;
+            }
+            Ok(())
+        }
+    }
+
+    impl WorkerPicker for Scoped {
+        fn required_inputs(&self) -> SelectionInputs {
+            SelectionInputs::default().router(RouterInputs::OVERLAP_SCORES)
+        }
+        fn pick(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            assert!(request.router().load_reader().is_none());
+            assert!(request.is_tracked().is_none());
+            assert!(input.cache().is_none());
+            assert_eq!(request.router().indexer().unwrap().device().count(), 1);
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn composed_callbacks_have_independent_scopes() {
+        let policy = WorkerSelectionPolicy::new_with_filters(
+            "test",
+            vec![Box::new(Scoped)],
+            vec![Box::new(Scoped)],
+            Box::new(Scoped),
+        );
+        let chosen = SelectionCase::new(160, 16)
+            .worker(
+                1,
+                CaseWorker::new()
+                    .active_requests(3)
+                    .device_overlap_blocks(4),
+            )
+            .select(&policy)
+            .unwrap();
+        assert_eq!(chosen, WorkerWithDpRank::from_worker_id(1));
+    }
+}

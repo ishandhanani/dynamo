@@ -18,6 +18,9 @@ use crate::{
     WorkerSelectionPolicyError,
 };
 
+use crate::experimental::selection::{
+    EligibleWorkers, SelectionInputView, SelectionInputs, SelectionProgram,
+};
 use crate::runtime::RuntimePolicyState;
 use crate::{
     CacheSnapshot, CandidateData, ScoredWorkerCandidate, WorkerCacheData, WorkerCacheInputs,
@@ -31,11 +34,50 @@ use crate::{RuntimePolicyBuilder, RuntimePolicyConfig, RuntimePolicyError, Runti
 ///
 /// A policy pulls rows through this rather than receiving a built table, so a policy with
 /// filters asks a rank for its scorer columns only once its filters kept it, and the kernel
-/// never needs to know which ranks a policy rejected. Everything is statically dispatched:
+/// never needs to know which ranks a policy rejected. The composed walk is statically dispatched:
 /// the walk, the rank, and the row it builds inline into the policy's scratch.
 pub trait CandidateRowSource {
-    /// Visit every eligible rank in turn, stopping when the visitor says so.
-    fn visit_ranks<V: RankVisitor>(&self, visitor: &mut V);
+    /// Additional scheduler facts for opt-in components.
+    fn selection_signals(&self) -> crate::host::SelectionSignals<'_> {
+        Default::default()
+    }
+
+    /// Enumerate eligible identities lazily for programs that use Rust iterators.
+    fn rank_ids(&self) -> Box<dyn Iterator<Item = WorkerWithDpRank> + '_>;
+
+    /// Streaming walk for stages. Does not allocate an iterator.
+    fn visit_ranks<V: RankVisitor>(&self, visitor: &mut V)
+    where
+        Self: Sized;
+
+    /// Early exit without allocating an iterator.
+    fn find_rank(
+        &self,
+        matches: &mut dyn FnMut(WorkerWithDpRank) -> bool,
+    ) -> Option<WorkerWithDpRank>;
+    fn eligible(&self, worker: WorkerWithDpRank) -> bool;
+
+    /// Direct reads for a rank already validated by the current selection.
+    fn cache(&self, worker: WorkerWithDpRank) -> WorkerCacheData;
+    fn preferred_taint_multiplier(&self, worker: WorkerWithDpRank) -> Option<f64>;
+    fn kv_copy(&self, worker: WorkerWithDpRank) -> Option<crate::WorkerCopyInput>;
+
+    /// Best eligible reuse in tokens, independent of the program's traversal.
+    fn best_cached_tokens(&self) -> u32
+    where
+        Self: Sized,
+    {
+        struct Best(u32);
+        impl RankVisitor for Best {
+            fn visit<R: CandidateRank>(&mut self, rank: &R) -> bool {
+                self.0 = self.0.max(rank.row(WorkerInputs::NONE).raw_cached_tokens);
+                false
+            }
+        }
+        let mut best = Best(0);
+        self.visit_ranks(&mut best);
+        best.0
+    }
 
     /// A rank's configured capacity, when a scorer or picker asks for its `WorkerInfo`
     /// after the walk.
@@ -70,9 +112,9 @@ pub trait CandidateRank {
 #[derive(Debug)]
 pub struct RowPick {
     pub worker: WorkerWithDpRank,
-    /// The picked row's total cost.
+    /// The picked row's total cost, zero for direct programs.
     pub cost: f64,
-    /// Highest `raw_cached_tokens` over the rows every filter kept.
+    /// Highest `raw_cached_tokens` over the rows every filter kept (all eligible rows for direct programs).
     pub max_raw_cached_tokens: u32,
     /// The retained per-candidate costs, when a trace was requested.
     pub trace: Option<SelectionTrace>,
@@ -104,17 +146,19 @@ enum WorkerSelectionPolicyState {
     Reference(Box<SelectionConfig>, DefaultWorkerPicker),
     /// Policy-local state owned and called serially by one scheduler queue actor.
     Composed(RefCell<ComposedPolicyState>),
+    Program(SelectionInputs, RefCell<Box<dyn SelectionProgram>>),
 }
 
 struct ComposedPolicyState {
-    filters: Vec<(WorkerInputs, Box<dyn WorkerFilter>)>,
-    scorers: Vec<(WorkerInputs, Box<dyn WorkerScorer>)>,
+    filters: Vec<(SelectionInputs, Box<dyn WorkerFilter>)>,
+    scorers: Vec<(SelectionInputs, Box<dyn WorkerScorer>)>,
     picker: Box<dyn WorkerPicker>,
     filter_inputs: WorkerInputs,
     scorer_picker_inputs: WorkerInputs,
     picker_inputs: WorkerInputs,
     /// The picker's declaration before any stripping, which decides whether it can run hosted.
-    picker_declared_inputs: WorkerInputs,
+    picker_declared_inputs: SelectionInputs,
+    required: SelectionInputs,
     unscored_candidates: Vec<CandidateData>,
     score_contributions: Vec<f64>,
     candidates: Vec<ScoredWorkerCandidate>,
@@ -192,9 +236,9 @@ impl<'a> WorkerSelectionPolicyContext<'a> {
     }
 }
 
-/// Native scorer/picker composition behind the kernel's `WorkerSelector`.
+/// A direct selection program or a composition of filters, scorers and a picker.
 ///
-/// Routing hosts supply a policy factory. Both builtin and external policies compose
+/// Routing hosts supply a policy factory. Use [`Self::from_program`] for direct selection or compose
 /// scorers and a picker through [`Self::new`], with optional filters through [`Self::new_with_filters`].
 /// The kernel drives a policy through
 /// [`WorkerSelectionPolicyHostExt::select_rows`](crate::host::WorkerSelectionPolicyHostExt::select_rows)
@@ -208,6 +252,26 @@ pub struct WorkerSelectionPolicy {
 }
 
 impl WorkerSelectionPolicy {
+    /// Build a scheduler program with indexed access to eligible ranks.
+    /// The host prepares no candidate table and emits no cost trace.
+    pub fn from_program(
+        worker_label: &'static str,
+        program: impl SelectionProgram + 'static,
+    ) -> Result<Self, WorkerSelectionPolicyError> {
+        let inputs = program.required_inputs();
+        if inputs.worker.contains(WorkerInputs::DEVICE) {
+            return Err(WorkerSelectionPolicyError::failed(
+                "device is available only to hosted pickers",
+            ));
+        }
+        Ok(Self {
+            worker_label,
+            exclusive_affinity: false,
+            runtime: None,
+            state: WorkerSelectionPolicyState::Program(inputs, RefCell::new(Box::new(program))),
+        })
+    }
+
     /// Build a policy with no filters.
     ///
     /// `worker_label` identifies the worker pool in routing logs. A typed policy factory normally
@@ -232,43 +296,46 @@ impl WorkerSelectionPolicy {
         scorers: Vec<Box<dyn WorkerScorer>>,
         picker: Box<dyn WorkerPicker>,
     ) -> Self {
-        let picker_declared_inputs = picker.required_worker_inputs();
+        let picker_declared_inputs = picker.required_inputs();
         // Fetch inputs are filled once every row is built, so only scorers receive them.
-        let picker_inputs = picker_declared_inputs.without(WorkerInputs::KV_COPY);
+        let picker_inputs = picker_declared_inputs.worker.without(WorkerInputs::KV_COPY);
         // Freeze each declaration once; callbacks must not inherit another component's access.
         // Active-request counts are a picker lookup, so filters and scorers never receive them.
         let filters: Vec<_> = filters
             .into_iter()
             .map(|filter| {
-                (
-                    filter.required_worker_inputs().without(
-                        WorkerInputs::KV_COPY
-                            | WorkerInputs::ACTIVE_REQUESTS
-                            | WorkerInputs::DECODE_PROGRESS,
-                    ),
-                    filter,
-                )
+                let mut inputs = filter.required_inputs();
+                inputs.worker = inputs.worker.without(
+                    WorkerInputs::KV_COPY
+                        | WorkerInputs::ACTIVE_REQUESTS
+                        | WorkerInputs::DECODE_PROGRESS,
+                );
+                (inputs, filter)
             })
             .collect();
         let scorers: Vec<_> = scorers
             .into_iter()
             .map(|scorer| {
-                (
-                    scorer
-                        .required_worker_inputs()
-                        .without(WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DECODE_PROGRESS),
-                    scorer,
-                )
+                let mut inputs = scorer.required_inputs();
+                inputs.worker = inputs
+                    .worker
+                    .without(WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DECODE_PROGRESS);
+                (inputs, scorer)
             })
             .collect();
-        let filter_inputs = filters
+        let filter_requirements = filters
             .iter()
-            .fold(WorkerInputs::NONE, |inputs, (required, _)| {
-                inputs | *required
-            });
-        let scorer_picker_inputs = scorers
-            .iter()
-            .fold(picker_inputs, |inputs, (required, _)| inputs | *required);
+            .fold(SelectionInputs::default(), |acc, (i, _)| acc.union(*i));
+        let scoring = scorers.iter().fold(
+            SelectionInputs {
+                worker: picker_inputs,
+                ..picker_declared_inputs
+            },
+            |acc, (i, _)| acc.union(*i),
+        );
+        let filter_inputs = filter_requirements.worker;
+        let scorer_picker_inputs = scoring.worker;
+        let required = scoring.union(filter_requirements);
         Self {
             worker_label,
             exclusive_affinity: false,
@@ -281,6 +348,7 @@ impl WorkerSelectionPolicy {
                 scorer_picker_inputs,
                 picker_inputs,
                 picker_declared_inputs,
+                required,
                 unscored_candidates: Vec::new(),
                 score_contributions: Vec::new(),
                 candidates: Vec::new(),
@@ -311,7 +379,7 @@ impl WorkerSelectionPolicy {
         self.runtime = Some(Box::new(RuntimePolicyState::new(
             parameters,
             builder,
-            self.required_worker_inputs(),
+            self.required_inputs(),
         )));
         self
     }
@@ -337,7 +405,7 @@ impl WorkerSelectionPolicy {
         // Hosts freeze these requirements when constructing their routing pipeline.
         if !runtime
             .available_inputs
-            .contains(replacement.required_worker_inputs())
+            .contains(replacement.required_inputs())
             || self.exclusive_affinity != replacement.exclusive_affinity
             || self.worker_label != replacement.worker_label
         {
@@ -358,13 +426,17 @@ impl WorkerSelectionPolicy {
 
     /// Optional worker data the policy's filters, scorers, and picker declared.
     pub fn required_worker_inputs(&self) -> WorkerInputs {
+        self.required_inputs().host_inputs()
+    }
+
+    fn required_inputs(&self) -> SelectionInputs {
         match &self.state {
             #[cfg(any(test, feature = "testing", feature = "bench"))]
-            WorkerSelectionPolicyState::Reference(..) => WorkerInputs::CACHE | WorkerInputs::LOAD,
-            WorkerSelectionPolicyState::Composed(state) => {
-                let state = state.borrow();
-                state.filter_inputs | state.scorer_picker_inputs
+            WorkerSelectionPolicyState::Reference(..) => {
+                SelectionInputs::default().worker(WorkerInputs::CACHE | WorkerInputs::LOAD)
             }
+            WorkerSelectionPolicyState::Program(inputs, _) => *inputs,
+            WorkerSelectionPolicyState::Composed(state) => state.borrow().required,
         }
     }
 
@@ -385,6 +457,7 @@ impl WorkerSelectionPolicy {
         match &self.state {
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             WorkerSelectionPolicyState::Reference(..) => false,
+            WorkerSelectionPolicyState::Program(..) => true,
             WorkerSelectionPolicyState::Composed(state) => !state.borrow().filters.is_empty(),
         }
     }
@@ -396,12 +469,14 @@ impl WorkerSelectionPolicy {
         match &self.state {
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             WorkerSelectionPolicyState::Reference(..) => false,
+            WorkerSelectionPolicyState::Program(..) => false,
             WorkerSelectionPolicyState::Composed(state) => {
                 let state = state.borrow();
                 state.filters.is_empty()
                     && state.scorers.is_empty()
                     && (WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DEVICE)
-                        .contains(state.picker_declared_inputs)
+                        .contains(state.picker_declared_inputs.worker)
+                    && !state.required.needs_scope()
             }
         }
     }
@@ -427,6 +502,7 @@ impl WorkerSelectionPolicy {
     pub fn reference_parts(&self) -> Option<(&SelectionConfig, &DefaultWorkerPicker)> {
         match &self.state {
             WorkerSelectionPolicyState::Reference(config, picker) => Some((config, picker)),
+            WorkerSelectionPolicyState::Program(..) => None,
             WorkerSelectionPolicyState::Composed(_) => None,
         }
     }
@@ -437,6 +513,7 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
         match &self.state {
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             WorkerSelectionPolicyState::Reference(..) => None,
+            WorkerSelectionPolicyState::Program(..) => None,
             WorkerSelectionPolicyState::Composed(state) => {
                 let state = state.borrow();
                 state.filters.is_empty().then(|| CandidatePreparer {
@@ -449,6 +526,7 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
 
     fn accepts_prepared(&self, prepared: &PreparedRows) -> bool {
         match &self.state {
+            WorkerSelectionPolicyState::Program(..) => false,
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             WorkerSelectionPolicyState::Reference(..) => false,
             WorkerSelectionPolicyState::Composed(state) => state.borrow().accepts(prepared),
@@ -462,13 +540,35 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
         prepared: Option<PreparedRows>,
         trace: Option<SelectionTraceSpec>,
     ) -> Result<RowPick, SelectionFailure> {
-        // With the reference policy compiled out the match has one arm; clippy then asks for a
-        // `let`, which would not compile with it in.
-        #[cfg_attr(
-            not(any(test, feature = "testing", feature = "bench")),
-            allow(clippy::infallible_destructuring_match)
-        )]
         let state = match &self.state {
+            WorkerSelectionPolicyState::Program(inputs, program) => {
+                let state = EligibleWorkers::new(source, request, inputs.worker);
+                let choice = inputs.invoke(request, source, |request| {
+                    let workers = EligibleWorkers::new(source, request, inputs.worker);
+                    program
+                        .borrow_mut()
+                        .select(SelectionInputView::new(workers))
+                })?;
+                let Some(worker) = choice else {
+                    return Err(if state.find(|_| true).is_some() {
+                        SelectionFailure::AllFiltered
+                    } else {
+                        SelectionFailure::NoCandidates
+                    });
+                };
+                if !state.eligible(worker) {
+                    return Err(WorkerSelectionPolicyError::failed(
+                        "program selected an ineligible rank",
+                    )
+                    .into());
+                }
+                return Ok(RowPick {
+                    worker,
+                    cost: 0.0,
+                    max_raw_cached_tokens: source.best_cached_tokens(),
+                    trace: None,
+                });
+            }
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             WorkerSelectionPolicyState::Reference(..) => {
                 return Err(WorkerSelectionPolicyError::failed(
@@ -503,14 +603,13 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
         if !self.can_run_hosted() {
             return Err(self);
         }
-        #[cfg_attr(
-            not(any(test, feature = "testing", feature = "bench")),
-            allow(clippy::infallible_destructuring_match)
-        )]
         let state = match self.state {
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             WorkerSelectionPolicyState::Reference(..) => {
                 unreachable!("can_run_hosted rejects the reference selector")
+            }
+            WorkerSelectionPolicyState::Program(..) => {
+                unreachable!("direct programs require the scheduler")
             }
             WorkerSelectionPolicyState::Composed(state) => state,
         };
@@ -606,6 +705,7 @@ impl ComposedPolicyState {
         let filter_inputs = self.filter_inputs;
         let scorer_picker_inputs = self.scorer_picker_inputs;
         let mut visitor = FilterRows {
+            source,
             state: self,
             request,
             cache_snapshot,
@@ -711,11 +811,18 @@ impl ComposedPolicyState {
         score_contributions.resize(candidates.len(), f64::NAN);
         for (scorer_index, (inputs, scorer)) in scorers.iter().enumerate() {
             score_contributions.fill(f64::NAN);
-            scorer.score(
-                request,
-                WorkerCandidates::new(unscored_candidates, *inputs, cache_snapshot, &info),
-                score_contributions,
-            )?;
+            inputs.invoke(request, source, |request| {
+                scorer.score(
+                    request,
+                    WorkerCandidates::new(
+                        unscored_candidates,
+                        inputs.worker,
+                        cache_snapshot,
+                        &info,
+                    ),
+                    score_contributions,
+                )
+            })?;
             for (row, (contribution, scored)) in score_contributions
                 .iter()
                 .zip(candidates.iter_mut())
@@ -815,7 +922,11 @@ impl ComposedPolicyState {
                     .then_some(cache_snapshot.pool_snapshot)
                     .flatten(),
             );
-        let row = picker.pick(request, picker_input)?;
+        let row = self
+            .picker_declared_inputs
+            .invoke(request, source, |request| {
+                picker.pick(request, picker_input)
+            })?;
         let Some(candidate) = candidates.get(row) else {
             return Err(WorkerSelectionPolicyError::InvalidPickerRow {
                 row,
@@ -855,6 +966,7 @@ impl RankVisitor for PushRows<'_> {
 /// what the filters asked for until the filters keep it, so a rejected rank never
 /// materializes scorer inputs.
 struct FilterRows<'s, 'c> {
+    source: &'s dyn CandidateRowSource,
     state: &'s mut ComposedPolicyState,
     request: &'s WorkerSelectionRequest<'c>,
     cache_snapshot: &'s CacheSnapshot<'c>,
@@ -872,10 +984,17 @@ impl RankVisitor for FilterRows<'_, '_> {
         let filter_candidate = rank.row(self.filter_inputs);
         let info = |_: usize| WorkerInfo::new(filter_candidate.worker, rank.capacity());
         for (inputs, filter) in &self.state.filters {
-            match filter.keep(
-                self.request,
-                WorkerCandidate::new(&filter_candidate, *inputs, self.cache_snapshot, &info),
-            ) {
+            match inputs.invoke(self.request, self.source, |request| {
+                filter.keep(
+                    request,
+                    WorkerCandidate::new(
+                        &filter_candidate,
+                        inputs.worker,
+                        self.cache_snapshot,
+                        &info,
+                    ),
+                )
+            }) {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(policy_error) => {
@@ -1144,6 +1263,49 @@ mod row_source_tests {
     use rustc_hash::FxHashMap;
     use std::cell::Cell;
 
+    #[test]
+    fn routing_reads_only_requested_ranks_and_signals() {
+        let table = Table::new(vec![rank(1, 0, 3.0), rank(2, 0, 4.0)]);
+        let calls = Cell::new(0);
+        let progress = |_| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let request = request().with_decode_progress(Some(&progress));
+        let state = EligibleWorkers::new(
+            &table,
+            &request,
+            WorkerInputs::CACHE | WorkerInputs::DECODE_PROGRESS,
+        );
+        let mut visited = 0;
+        let first = state
+            .find(|rank| {
+                visited += 1;
+                assert!(rank.active_requests().is_none());
+                true
+            })
+            .unwrap();
+        assert_eq!(visited, 1);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(table.rows_built.get(), 0);
+        assert_eq!(state.into_iter().count(), 2);
+        let worker = state.get(first).unwrap();
+        assert!(worker.decode_progress().is_none());
+        assert!(worker.load().is_none());
+        assert_eq!(table.rows_built.get(), 0);
+        assert_eq!(worker.cache().unwrap().device_overlap_blocks(), 3.0);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(table.rows_built.get(), 1);
+        let restricted = EligibleWorkers::new(&table, &request, WorkerInputs::NONE);
+        let worker = restricted.get(first).unwrap();
+        assert!(worker.decode_progress().is_none());
+        assert!(worker.cache().is_none());
+        assert!(worker.kv_copy().is_none());
+        assert!(worker.preferred_taint_multiplier().is_none());
+        assert_eq!(table.rows_built.get(), 1);
+        assert_eq!(calls.get(), 1);
+    }
+
     struct Rank {
         worker: WorkerWithDpRank,
         raw_cached_tokens: u32,
@@ -1212,6 +1374,32 @@ mod row_source_tests {
     }
 
     impl CandidateRowSource for Table {
+        fn rank_ids(&self) -> Box<dyn Iterator<Item = WorkerWithDpRank> + '_> {
+            Box::new(self.ranks.iter().map(|rank| rank.worker))
+        }
+        fn find_rank(
+            &self,
+            matches: &mut dyn FnMut(WorkerWithDpRank) -> bool,
+        ) -> Option<WorkerWithDpRank> {
+            self.ranks.iter().map(|r| r.worker).find(|&w| matches(w))
+        }
+        fn eligible(&self, worker: WorkerWithDpRank) -> bool {
+            self.ranks.iter().any(|r| r.worker == worker)
+        }
+        fn cache(&self, worker: WorkerWithDpRank) -> WorkerCacheData {
+            self.row_of(
+                self.ranks.iter().find(|r| r.worker == worker).unwrap(),
+                WorkerInputs::CACHE,
+            )
+            .cache
+        }
+        fn preferred_taint_multiplier(&self, _: WorkerWithDpRank) -> Option<f64> {
+            None
+        }
+        fn kv_copy(&self, _: WorkerWithDpRank) -> Option<crate::WorkerCopyInput> {
+            None
+        }
+
         fn visit_ranks<V: RankVisitor>(&self, visitor: &mut V) {
             for rank in &self.ranks {
                 if visitor.visit(&TableRank { table: self, rank }) {

@@ -254,3 +254,51 @@ fn grpc_metric_batch_converts_and_ingests_into_data_layer() {
     assert_eq!(row.metric_by_name("est_wait_ms").unwrap().value, 11.5);
     assert!(row.metric_by_name("bad_nan").is_none());
 }
+
+#[test]
+fn decision_reads_skip_undeclared_and_ineligible_sources() {
+    use crate::read::{ReadSource, RouterInputs};
+
+    // A host without scheduler or worker-selection dependencies. Any unexpected read fails.
+    struct Host;
+    impl ReadSource for Host {
+        type Queue<'a> = &'a str;
+        type Load = usize;
+        type SlotTracker<'a> = bool;
+        fn slot_tracker(&self, include_prompts: bool) -> Option<bool> {
+            Some(include_prompts)
+        }
+        fn eligible(&self, _: WorkerWithDpRank) -> bool {
+            false
+        }
+        fn observed_load(&self, _: WorkerWithDpRank) -> Option<usize> {
+            panic!("ineligible load")
+        }
+        type Indexer<'a> = ();
+        fn indexer(&self) -> Option<()> {
+            panic!("undeclared overlap")
+        }
+        fn queue(&self) -> Option<&str> {
+            panic!("undeclared queue")
+        }
+    }
+
+    let pool = crate::PoolSnapshot::empty(1);
+    let view = DataLayer::read(
+        Some(&Host),
+        RouterInputs::LOAD_READER | RouterInputs::INFLIGHT_REQUESTS | RouterInputs::SLOT_TRACKER,
+        Some(&pool),
+    );
+    let rank = WorkerWithDpRank::new(1, 0);
+    assert!(view.pool_state().is_none());
+    assert!(view.queue().is_none());
+    assert!(view.indexer().is_none());
+    assert!(view.load_reader().unwrap().get(rank).is_none());
+    assert_eq!(view.slot_tracker(), Some(true));
+    let bookings = DataLayer::read(Some(&Host), RouterInputs::INFLIGHT_REQUESTS, None);
+    assert_eq!(bookings.slot_tracker(), Some(false));
+    assert_eq!(
+        DataLayer::read(Some(&Host), RouterInputs::NONE, None).slot_tracker(),
+        None
+    );
+}

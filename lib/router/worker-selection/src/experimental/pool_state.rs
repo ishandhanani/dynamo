@@ -3,7 +3,9 @@
 
 //! Experimental pool-state and custom worker-metric access backed by `dynamo-router-data-layer`.
 //!
-//! - Request-path filters, scorers, and pickers declare [`WORKER_METRICS`] and read per-worker
+//! - Declare [`RouterInputs::POOL_STATE`](super::selection::RouterInputs::POOL_STATE) to read
+//!   the whole partition snapshot via `request.router().pool_state()` and use row helpers.
+//! - Declare [`WORKER_METRICS`] alone for narrower access to per-worker
 //!   custom metrics from the host's lent [`PoolSnapshot`] without expanding `CandidateData`.
 //! - Background control loops call [`PoolStateContext::pool_state`] on
 //!   [`WorkerSelectionPolicyContext`] at factory creation to obtain a read-only
@@ -14,6 +16,7 @@ pub use dynamo_router_data_layer::{
     WorkerLoadTotals, WorkerStateView,
 };
 
+use super::selection::EligibleWorker;
 use crate::{WorkerCandidate, WorkerInputView, WorkerInputs, WorkerSelectionPolicyContext};
 
 /// Request worker-level custom and engine metrics from the host's lent [`PoolSnapshot`].
@@ -23,10 +26,23 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Reads a candidate's custom metrics in a filter or scorer.
+/// Reads custom metrics for an eligible rank or a candidate.
 pub trait WorkerMetrics: sealed::Sealed {
     fn worker_metric(self, id: MetricId) -> Option<MetricSample>;
     fn worker_metric_by_name(self, name: &str) -> Option<MetricSample>;
+}
+
+impl sealed::Sealed for EligibleWorker<'_> {}
+
+impl WorkerMetrics for EligibleWorker<'_> {
+    fn worker_metric(self, id: MetricId) -> Option<MetricSample> {
+        self.metric_snapshot()?.metric_value(self.worker(), id)
+    }
+
+    fn worker_metric_by_name(self, name: &str) -> Option<MetricSample> {
+        self.metric_snapshot()?
+            .metric_value_by_name(self.worker(), name)
+    }
 }
 
 impl sealed::Sealed for WorkerCandidate<'_> {}

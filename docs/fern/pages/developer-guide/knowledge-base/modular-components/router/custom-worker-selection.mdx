@@ -11,7 +11,7 @@ subtitle: Build Rust filters, scorers, and pickers for the Dynamo frontend or EP
 
 ## How It Works
 
-A custom policy replaces the worker-ranking step of Dynamo's routing pipeline. It has three kinds of component:
+A custom policy replaces the worker-ranking step of Dynamo's routing pipeline. You can implement one direct selection program or compose these three kinds of components.
 
 | Component | What it does |
 |---|---|
@@ -22,6 +22,41 @@ A custom policy replaces the worker-ranking step of Dynamo's routing pipeline. I
 ![An incoming request passes Dynamo's eligibility filters, then your WorkerFilter plugins, which keep or reject each worker, then your WorkerScorer plugins, which give each worker one cost. Dynamo sums the scorer costs. Your WorkerPicker chooses one candidate row. Dynamo validates the row, then handles accounting and reservation.](../../../../../assets/img/router-worker-selection-pipeline.svg)
 
 Every type, accessor and rule is in the [Custom Routing API Reference](custom-routing-api-reference.md). More compile-checked policies are in the [custom policy examples](https://github.com/ai-dynamo/dynamo/tree/main/examples/router/custom-policy-example), with in-tree package names and build-check commands in its [README](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/README.md). For an overload-aware soft pin, see [`soft-pin-repin`](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/soft-pin-repin/README.md), which keeps a session's target until its load passes a threshold and walks through an `A -> B -> B` test. Repository contributors who use a coding agent must also provide the [worker-selection API rules](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/worker-selection/AGENTS.md).
+
+## Selection Inputs (Experimental)
+
+Use `WorkerSelectionPolicy::from_program` with a `SelectionProgram` to control traversal. Import the experimental types from `dynamo_kv_router::plugins::experimental::selection` and `WorkerInputs` from `plugins::worker_selection`. Each component declares its own needs once in `required_inputs()`.
+
+The [prefix-shortlist example](https://github.com/ai-dynamo/dynamo/tree/main/examples/router/custom-policy-example/prefix-shortlist) combines queued pins, observed load and device matches to shortlist two ranks. It uses live prompt sharing and the optional `est_wait_ms` metric to break ties. Its scheduler test exercises all five sources together.
+
+```rust
+SelectionInputs::default()
+    .request(RequestInputs::SEQUENCE_HASHES | RequestInputs::DEADLINE)
+    .worker(WorkerInputs::ACTIVE_REQUESTS)
+    .router(RouterInputs::OVERLAP_SCORES | RouterInputs::QUEUE)
+    .router(RouterInputs::INFLIGHT_REQUESTS)
+```
+
+The program receives a read-only `SelectionInputView` for each decision. Its `inputs.router()` method returns a DataLayer view scoped to the component's declarations. Pool state, admission data and prompt matches have different observation times. Only the pool snapshot is pinned across stages.
+
+- `inputs.request()` exposes request metadata. Optional signals include sequence hashes used for tracking, the effective deadline, policy class and tracking or advisory status. Tracking hashes can be randomized. Selection’s `RequestInputs` is separate from classifier lifecycle subscriptions.
+- `inputs.workers().get(id)` returns an eligible rank or `None`. Read declared signals directly with `rank.cache()`, `rank.load()`, `rank.active_requests()`, `rank.decode_progress()`, `rank.resident_blocks()`, `rank.cache_owner_blocks()`, `rank.kv_copy()` and `rank.preferred_taint_multiplier()`. Use `for rank in inputs.workers()` for a full scan or `find` for an allocation-free early exit. Worker iteration allocates one iterator per walk. A first KV copy read may compute a transfer summary across ranks.
+- `RouterInputs::OVERLAP_SCORES` enables `inputs.router().indexer()` independently of worker cache columns. The view borrows completed results for the current prompt. Use `indexer.device()`, `indexer.host_pinned()` and `indexer.disk()` to iterate positive matches on eligible ranks in unspecified order. Each item is a rank and an unweighted block count. Disk includes external storage.
+- `indexer.get(rank)` probes the three tier maps directly. It returns `None` for an excluded rank or one with no positive matches. On a matching rank, `device()`, `host_pinned()` and `disk()` return separate counts, with zero for missing tiers. These reads cannot refresh results or issue arbitrary prefix queries.
+- `RouterInputs::LOAD_READER` enables `inputs.router().load_reader()` for observed load by eligible rank. Observed load can be missing for an eligible rank.
+- `RouterInputs::POOL_STATE` enables `inputs.router().pool_state()`. The scheduler lends one immutable DataLayer snapshot to all declaring stages for the decision. It covers the entire partition, including custom metrics and ranks outside the eligible set. Load is sampled every 100 ms and can lag live bookings. Use `inputs.workers().get(id)` to check eligibility.
+- With `POOL_STATE`, import `WorkerMetrics` from `plugins::experimental::pool_state` to use `rank.worker_metric(id)` or `rank.worker_metric_by_name(name)` on the same snapshot. Pickers use `WorkerMetricsByRow`. For row access alone, declare `.worker(WORKER_METRICS)` instead.
+- `RouterInputs::QUEUE` enables `router.queue()`. Use `pending_count()` for the count alone. Iteration borrows parked requests across lanes and classes in the current partition in unspecified order. Each entry includes request metadata, policy class, enqueue time, effective deadline, cached tokens and scheduling cost at enqueue.
+- `RouterInputs::INFLIGHT_REQUESTS` enables a read-only tracker view. Bind it with `let slots = inputs.router().slot_tracker()?;` in a helper that returns `Option`. Use `slots.inflight_request(rank, request_id)` for a single booking and `slots.inflight_snapshot(rank)` for all bookings on that rank. A single lookup returns `None` for an unknown request. The full snapshot copies the eligible rank’s tracked bookings and request IDs into an owned vector under a read lock. The lock is released before control returns. Each record includes start time, tracked prompt and output blocks, prefill status, expected output tokens and valid observed generated tokens when available. An empty vector means no bookings. A missing rank or unavailable tracker returns `None`. These live reads may be newer than the request’s load projection.
+- `RouterInputs::SLOT_TRACKER` enables both booking reads plus `slots.additional_active_blocks(rank, hashes)` and `slots.slot_snapshot(rank)`. All four methods require an eligible rank. Each call reads live state independently. The view borrows the tracker for one callback and holds no lock between calls. `slot_tracker()` returns `None` if the host has no tracker or the callback declares neither input.
+
+Use `additional_active_blocks` to query one rank's active prompt membership. Pass the ordered tracking hashes from `RequestInputs::SEQUENCE_HASHES`. The result counts blocks beyond the longest shared active prefix. A block can be cached on an idle worker and still count as additional. Randomized hashes prevent reuse across requests. For a full scan, `WorkerInputs::LOAD` already supplies `active_decode_blocks()` before placement and `decode_cost_blocks()` including the incoming request in the scheduler's projection.
+
+Use `slot_snapshot` when you need the sharing structure. It copies one rank's request records and distinct prompt hashes under a read lock. Each sequence's `prompt_tail` indexes `prompt_edges`. Follow `parent` toward the root. Each edge lists tracking hashes in prompt order, the number of requests ending there (`terminal_owners`), the number using the edge (`references`) and its per-block load weight. Indices are local to the snapshot. Output blocks contribute to tracked load when enabled and remain separate from the prompt tree. The snapshot also reports modeled remaining prefill tokens and the rounded, weighted active block count. These counts describe scheduler bookkeeping and cannot establish physical KV residency.
+
+Undeclared or unavailable optional signals return `None`. Queue context and admission deadlines can be absent outside the admission actor. Return `Ok(Some(worker))` to propose a rank or `Ok(None)` to decline. The host checks eligibility, including pinned ranks, and owns reservations.
+
+Filters, scorers and pickers can use the same declaration and read router signals through `request.router()` in their existing callbacks. Existing `required_worker_inputs()` implementations continue to work. A declaration by one stage grants no extra access to another.
 
 ## Use a Built-In Policy First
 

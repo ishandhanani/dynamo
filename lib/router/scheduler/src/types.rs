@@ -7,7 +7,6 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use dynamo_tokens::SequenceHash;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{Deserialize, Serialize};
 
 use super::config::RouterConfigOverride;
 use super::filter::RoutingEligibility;
@@ -122,15 +121,7 @@ pub type WorkerSelectionPolicyFactory = std::sync::Arc<
 pub type RejectThresholdsProvider =
     std::sync::Arc<dyn Fn() -> dynamo_slot_tracker::BusyThresholds + Send + Sync + 'static>;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TierOverlapBlocks {
-    #[serde(default)]
-    pub device: FxHashMap<WorkerWithDpRank, usize>,
-    #[serde(default)]
-    pub host_pinned: FxHashMap<WorkerWithDpRank, usize>,
-    #[serde(default)]
-    pub disk: FxHashMap<WorkerWithDpRank, usize>,
-}
+pub use dynamo_kv_indexer::host::TierOverlapBlocks;
 
 /// Downstream matches must include a wildcard arm because this enum is non-exhaustive.
 #[derive(Debug, thiserror::Error)]

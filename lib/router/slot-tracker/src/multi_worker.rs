@@ -2728,6 +2728,88 @@ mod tests {
     }
 
     #[test]
+    fn slot_snapshot_preserves_compressed_sharing_and_progress_after_release() {
+        let tracker = make_multi_sequences();
+        let worker = WorkerWithDpRank::new(1, 0);
+        let now = Instant::now();
+        let reader = tracker.slot_reader();
+        assert!(reader.slot_snapshot(WorkerWithDpRank::new(1, 9)).is_none());
+        for (id, token_sequence) in [
+            ("prefix", Some(vec![1, 2])),
+            ("left", Some(vec![1, 2, 3])),
+            ("duplicate", Some(vec![1, 2, 3])),
+            ("right", Some(vec![1, 2, 4])),
+            ("untracked", None),
+        ] {
+            tracker
+                .add_request(
+                    SequenceRequest {
+                        request_id: id.to_string(),
+                        token_sequence,
+                        track_prefill_tokens: true,
+                        expected_output_tokens: None,
+                        prefill_load_hint: tracking_hint(4),
+                        worker,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        let right = "right".to_string();
+        tracker.mark_prefill_completed(&right, now).unwrap();
+        tracker.add_output_block(&right, Some(0.5)).unwrap();
+        assert!(
+            reader
+                .inflight_request(worker, "right")
+                .unwrap()
+                .prefill_completed
+        );
+        struct ExcludeAll;
+        impl crate::host::SlotEligibility for ExcludeAll {
+            fn allows(&self, _: WorkerWithDpRank) -> bool {
+                false
+            }
+        }
+        let excluded = reader.for_selection(&ExcludeAll, true);
+        assert!(excluded.inflight_request(worker, "right").is_none());
+        assert!(excluded.inflight_snapshot(worker).is_none());
+        assert!(excluded.slot_snapshot(worker).is_none());
+        assert!(excluded.additional_active_blocks(worker, &[1, 2]).is_none());
+        let snapshot = reader.slot_snapshot(worker).unwrap();
+        assert_eq!(snapshot.active_prefill_tokens, 16);
+        assert_eq!(snapshot.prompt_edges.len(), 3);
+        let sequence = |id: &str| {
+            snapshot
+                .sequences
+                .iter()
+                .find(|s| s.request.request_id == id)
+                .unwrap()
+        };
+        let root = sequence("prefix").prompt_tail.unwrap();
+        let left = sequence("left").prompt_tail.unwrap();
+        let branch = sequence("right").prompt_tail.unwrap();
+        assert_eq!(sequence("untracked").prompt_tail, None);
+        assert_eq!(sequence("duplicate").prompt_tail, Some(left));
+        assert!(sequence("right").request.prefill_completed);
+        assert_eq!(sequence("right").request.output_blocks, 1);
+        let edges = &snapshot.prompt_edges;
+        assert_eq!(edges[root].hashes, [1, 2]);
+        assert_eq!(edges[root].parent, None);
+        assert_eq!(edges[root].terminal_owners, 1);
+        assert_eq!(edges[root].references, 4);
+        assert_eq!(edges[left].parent, Some(root));
+        assert_eq!(edges[left].references, 2);
+        assert_eq!(edges[branch].parent, Some(root));
+        assert_eq!(edges[branch].block_weight, 0.5);
+        assert_eq!(tracker.additional_active_blocks(&[1, 2, 4], worker), 0);
+        tracker.free(&right, now).unwrap();
+        assert!(reader.inflight_request(worker, "right").is_none());
+        assert_eq!(tracker.additional_active_blocks(&[1, 2, 4], worker), 1);
+        assert_eq!(reader.slot_snapshot(worker).unwrap().active_blocks, 3);
+        assert_eq!(edges[branch].hashes, [4]);
+    }
+
+    #[test]
     fn block_membership_index_matches_naive_loads_with_output_blocks_and_prefill_updates() {
         let sequences = make_multi_sequences();
         let worker_a = WorkerWithDpRank::new(1, 0);

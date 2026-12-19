@@ -240,38 +240,7 @@ pub fn cache_hit_estimates_from_tiered_matches(
     }
 }
 
-pub fn tier_overlap_blocks_from_tiered_matches(
-    tiered_matches: &TieredMatchDetails,
-) -> TierOverlapBlocks {
-    let mut tier_overlap_blocks = TierOverlapBlocks::default();
-    tier_overlap_blocks.device.extend(
-        tiered_matches
-            .device
-            .overlap_scores
-            .scores
-            .iter()
-            .map(|(worker, hits)| (*worker, *hits as usize)),
-    );
-
-    if let Some(host_matches) = tiered_matches.lower_tier.get(&StorageTier::HostPinned) {
-        tier_overlap_blocks.host_pinned.extend(
-            host_matches
-                .hits
-                .iter()
-                .map(|(worker, hits)| (*worker, *hits)),
-        );
-    }
-
-    for tier in [StorageTier::Disk, StorageTier::External] {
-        if let Some(matches) = tiered_matches.lower_tier.get(&tier) {
-            for (worker, hits) in &matches.hits {
-                *tier_overlap_blocks.disk.entry(*worker).or_default() += *hits;
-            }
-        }
-    }
-
-    tier_overlap_blocks
-}
+pub use dynamo_kv_indexer::host::tier_overlap_blocks_from_tiered_matches;
 
 pub fn build_overlap_scores_response(
     tiered: &TieredMatchDetails,

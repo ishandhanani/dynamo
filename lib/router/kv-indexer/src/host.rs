@@ -37,7 +37,10 @@ pub use crate::metrics::{
 pub use crate::observation::{
     ObservationError, ThreadPoolObservationPlan, ThreadPoolObservationSnapshot,
 };
-pub use crate::overlap::OverlapScores;
+pub use crate::overlap::{
+    IndexEligibility, IndexerView, OverlapScores, RankOverlap, TierOverlapBlocks,
+    tier_overlap_blocks_from_tiered_matches,
+};
 pub use crate::positional::PositionalIndexer;
 pub use crate::pruning::{BlockEntry, PruneConfig, PruneManager};
 pub use crate::radix_tree::RadixTree;

@@ -1409,6 +1409,163 @@ async fn partition_rejects_resident_blocks_without_cache() {
 }
 
 #[tokio::test]
+async fn data_layer_program_reads_only_declared_views() {
+    use dynamo_worker_selection::WorkerSelectionPolicyError;
+    use dynamo_worker_selection::experimental::pool_state::{WORKER_METRICS, WorkerMetrics};
+    use dynamo_worker_selection::experimental::selection::{
+        RouterInputs, SelectionInputView, SelectionInputs, SelectionProgram,
+    };
+
+    struct ReadMetric(bool);
+    impl SelectionProgram for ReadMetric {
+        fn required_inputs(&self) -> SelectionInputs {
+            if self.0 {
+                SelectionInputs::default().router(RouterInputs::POOL_STATE)
+            } else {
+                SelectionInputs::default().worker(WORKER_METRICS)
+            }
+        }
+
+        fn select(
+            &mut self,
+            inputs: SelectionInputView<'_>,
+        ) -> Result<Option<WorkerWithDpRank>, WorkerSelectionPolicyError> {
+            let pool = inputs.router().pool_state();
+            assert_eq!(pool.is_some(), self.0);
+            Ok(inputs.workers().find(|rank| {
+                let metric = rank.worker_metric_by_name("penalty");
+                let value = metric.unwrap().value;
+                if let Some(pool) = pool {
+                    assert_eq!(
+                        value,
+                        pool.get(rank.worker())
+                            .unwrap()
+                            .metric_by_name("penalty")
+                            .unwrap()
+                            .value
+                    );
+                }
+                value == 0.0
+            }))
+        }
+    }
+
+    for whole_pool in [true, false] {
+        let factory: WorkerSelectionPolicyFactory = Arc::new(move |ctx| {
+            WorkerSelectionPolicy::from_program(ctx.worker_type().as_str(), ReadMetric(whole_pool))
+                .unwrap()
+        });
+        let core = core_with(
+            test_config(false),
+            SelectionHost::default(),
+            Some(factory),
+            WorkerType::Aggregated,
+            None,
+        );
+        for id in [1, 2] {
+            core.upsert_worker(worker(id)).await.unwrap();
+        }
+        let writer = core.data_layer_writer(&default_key()).unwrap();
+        for chosen in [1, 2] {
+            for id in [1, 2] {
+                writer.set_custom_metric_by_name(
+                    WorkerWithDpRank::new(id, 0),
+                    "penalty",
+                    f64::from(id != chosen),
+                    chosen,
+                    true,
+                );
+            }
+            assert_eq!(
+                core.select(select_request()).await.unwrap().worker_id,
+                chosen
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn data_layer_snapshot_is_pinned_across_stages() {
+    use dynamo_router_data_layer::DataLayerWriter;
+    use dynamo_worker_selection::experimental::pool_state::{
+        WORKER_METRICS, WorkerMetrics, WorkerMetricsByRow,
+    };
+    use dynamo_worker_selection::experimental::selection::{RouterInputs, SelectionInputs};
+    use dynamo_worker_selection::{
+        WorkerCandidates, WorkerPicker, WorkerScorer, WorkerSelectionPolicyError,
+    };
+    use std::sync::OnceLock;
+
+    struct PublishDuringScore(Arc<OnceLock<DataLayerWriter>>);
+    impl WorkerScorer for PublishDuringScore {
+        fn required_inputs(&self) -> SelectionInputs {
+            SelectionInputs::default().router(RouterInputs::POOL_STATE)
+        }
+        fn score(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            candidates: WorkerCandidates<'_>,
+            costs: &mut [f64],
+        ) -> Result<(), WorkerSelectionPolicyError> {
+            let pool = request.router().pool_state().unwrap();
+            let rank = WorkerWithDpRank::new(1, 0);
+            costs[0] = pool.metric_value_by_name(rank, "penalty").unwrap().value;
+            let row = candidates.iter().next().unwrap();
+            assert_eq!(
+                row.worker_metric_by_name("penalty").unwrap().value,
+                costs[0]
+            );
+            self.0
+                .get()
+                .unwrap()
+                .set_custom_metric_by_name(rank, "penalty", 9.0, 2000, true);
+            Ok(())
+        }
+    }
+    struct CheckPinned;
+    impl WorkerPicker for CheckPinned {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WORKER_METRICS
+        }
+        fn pick(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            assert!(request.router().pool_state().is_none());
+            let sample = input.worker_metric_by_name(0, "penalty").unwrap();
+            assert_eq!(
+                sample.value,
+                input.candidates().iter().next().unwrap().cost()
+            );
+            Ok(0)
+        }
+    }
+
+    let writer = Arc::new(OnceLock::new());
+    let publisher = writer.clone();
+    let factory: WorkerSelectionPolicyFactory = Arc::new(move |ctx| {
+        WorkerSelectionPolicy::new(
+            ctx.worker_type().as_str(),
+            vec![Box::new(PublishDuringScore(publisher.clone()))],
+            Box::new(CheckPinned),
+        )
+    });
+    let core = core_with(
+        test_config(false),
+        SelectionHost::default(),
+        Some(factory),
+        WorkerType::Aggregated,
+        None,
+    );
+    core.upsert_worker(worker(1)).await.unwrap();
+    writer
+        .get_or_init(|| core.data_layer_writer(&default_key()).unwrap())
+        .set_custom_metric_by_name(WorkerWithDpRank::new(1, 0), "penalty", 3.0, 1000, true);
+    core.select(select_request()).await.unwrap();
+}
+
+#[tokio::test]
 async fn data_layer_custom_metrics_drive_selection_and_background_watcher() {
     use dynamo_worker_selection::experimental::pool_state::{
         MetricId, PoolStateContext, WORKER_METRICS, WorkerMetrics,

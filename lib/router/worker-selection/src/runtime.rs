@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use super::{WorkerInputs, WorkerSelectionPolicy};
+use super::WorkerSelectionPolicy;
+use crate::experimental::selection::SelectionInputs;
 
 /// Resolved policy parameters and their revision within one router instance.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -72,7 +73,7 @@ pub type RuntimePolicyBuilder = Arc<
 >;
 
 pub(crate) struct RuntimePolicyState {
-    pub(crate) available_inputs: WorkerInputs,
+    pub(crate) available_inputs: SelectionInputs,
     initial: Map<String, Value>,
     current: RuntimePolicyConfig,
     builder: RuntimePolicyBuilder,
@@ -82,7 +83,7 @@ impl RuntimePolicyState {
     pub(crate) fn new(
         parameters: Map<String, Value>,
         builder: RuntimePolicyBuilder,
-        available_inputs: WorkerInputs,
+        available_inputs: SelectionInputs,
     ) -> Self {
         Self {
             available_inputs,

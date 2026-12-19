@@ -400,12 +400,13 @@ impl SelectionCore {
                 if let Some(counts) = resident_blocks {
                     scheduler.set_resident_block_counts(counts);
                 }
-                let needs_worker_metrics = inputs.contains(WorkerInputs::WORKER_METRICS);
-                if needs_worker_metrics {
+                // Both POOL_STATE and per-rank WORKER_METRICS use this snapshot.
+                let needs_pool_snapshot = inputs.contains(WorkerInputs::WORKER_METRICS);
+                if needs_pool_snapshot {
                     scheduler.set_pool_state(pool_state.clone());
                 }
                 drop(pool_state);
-                if policy_subscribed_pool_state || needs_worker_metrics {
+                if policy_subscribed_pool_state || needs_pool_snapshot {
                     let sampler_writer = data_layer.clone();
                     let sampler_cancel = self.cancel_token.child_token();
                     let sampler_handle = data_layer.subscribe();

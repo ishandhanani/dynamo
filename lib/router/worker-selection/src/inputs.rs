@@ -84,10 +84,7 @@ impl<'a> WorkerCandidate<'a> {
     pub fn cache(self) -> Option<WorkerCacheInput<'a>> {
         self.inputs
             .contains(WorkerInputs::CACHE)
-            .then_some(WorkerCacheInput {
-                data: &self.data.cache,
-                snapshot: self.cache_snapshot,
-            })
+            .then_some(WorkerCacheInput::new(&self.data.cache, self.cache_snapshot))
     }
 
     /// Read this worker's load snapshot only when this component declared LOAD.
@@ -266,7 +263,7 @@ pub struct CacheSnapshot<'a> {
     pub has_tier_matches: bool,
     /// Lent only when a component declared RESIDENT_BLOCKS and the host has counts.
     pub resident_blocks: Option<&'a dyn ResidentBlockSource>,
-    /// Lent only when a component declared WORKER_METRICS and the host has a DataLayer snapshot.
+    /// Lent only when a component declared WORKER_METRICS or POOL_STATE and the host has a DataLayer snapshot.
     pub pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
 }
 
@@ -364,9 +361,19 @@ pub struct WorkerCacheData {
 /// Borrowed worker overlaps and shared-cache facts from one lookup snapshot.
 /// Available only to components that declare [`WorkerInputs::CACHE`].
 #[derive(Clone, Copy)]
-pub struct WorkerCacheInput<'a> {
-    data: &'a WorkerCacheData,
-    snapshot: &'a CacheSnapshot<'a>,
+pub struct WorkerCacheInput<'a, D = &'a WorkerCacheData> {
+    data: D,
+    shared_hits: Option<&'a SharedCacheHits>,
+    has_tier_matches: bool,
+}
+impl<'a, D> WorkerCacheInput<'a, D> {
+    pub(crate) fn new(data: D, snapshot: &CacheSnapshot<'a>) -> Self {
+        Self {
+            data,
+            shared_hits: snapshot.shared_hits,
+            has_tier_matches: snapshot.has_tier_matches,
+        }
+    }
 }
 
 /// Borrowed cache rows in the same order as a picker's candidates.
@@ -392,10 +399,9 @@ impl<'a> WorkerCacheInputs<'a> {
     /// Borrow one cache row, or None for an out-of-range index.
     #[inline]
     pub fn get(self, row: usize) -> Option<WorkerCacheInput<'a>> {
-        self.rows.get(row).map(|data| WorkerCacheInput {
-            data,
-            snapshot: self.snapshot,
-        })
+        self.rows
+            .get(row)
+            .map(|data| WorkerCacheInput::new(data, self.snapshot))
     }
 
     /// Iterate over cache rows without copying their data.
@@ -403,10 +409,9 @@ impl<'a> WorkerCacheInputs<'a> {
     pub fn iter(
         self,
     ) -> impl ExactSizeIterator<Item = WorkerCacheInput<'a>> + DoubleEndedIterator + Clone {
-        self.rows.iter().map(move |data| WorkerCacheInput {
-            data,
-            snapshot: self.snapshot,
-        })
+        self.rows
+            .iter()
+            .map(move |data| WorkerCacheInput::new(data, self.snapshot))
     }
 }
 
@@ -557,14 +562,14 @@ impl ScoredWorkerCandidate {
     }
 }
 
-impl<'a> WorkerCacheInput<'a> {
+impl<'a, D: std::borrow::Borrow<WorkerCacheData>> WorkerCacheInput<'a, D> {
     /// Unweighted shared-cache ranges in KV block positions, or None if no result was supplied.
     /// The host owns this snapshot. It does not change during the callback, and may lag engine state.
     /// Use `loadable_beyond(prefix)` for the blocks the engine can load after a worker's local
     /// prefix; `hits_beyond(prefix)` also counts hits after a gap, which the engine cannot load.
     #[inline]
     pub fn shared_hits(self) -> Option<&'a SharedCacheHits> {
-        self.snapshot.shared_hits
+        self.shared_hits
     }
 
     /// Whether the request snapshot contains any tier-specific matches before worker filtering.
@@ -572,7 +577,7 @@ impl<'a> WorkerCacheInput<'a> {
     /// observed matches, not worker cache capacity or whether a particular worker has a match.
     #[inline]
     pub fn has_tier_matches(self) -> bool {
-        self.snapshot.has_tier_matches
+        self.has_tier_matches
     }
 
     /// Host accounting estimate for this worker, in weighted KV blocks and rounded tokens.
@@ -582,27 +587,27 @@ impl<'a> WorkerCacheInput<'a> {
     #[inline]
     pub fn accounting_cache_estimate(&self) -> (f64, usize) {
         (
-            self.data.effective_overlap_blocks,
-            self.data.estimated_cached_tokens,
+            self.data.borrow().effective_overlap_blocks,
+            self.data.borrow().estimated_cached_tokens,
         )
     }
 
     /// Return device-resident prefix overlap in KV blocks.
     #[inline]
     pub fn device_overlap_blocks(&self) -> f64 {
-        self.data.device_overlap_blocks
+        self.data.borrow().device_overlap_blocks
     }
 
     /// Return host-pinned prefix overlap in KV blocks.
     #[inline]
     pub fn host_overlap_blocks(&self) -> f64 {
-        self.data.host_overlap_blocks
+        self.data.borrow().host_overlap_blocks
     }
 
     /// Return disk prefix overlap in KV blocks.
     #[inline]
     pub fn disk_overlap_blocks(&self) -> f64 {
-        self.data.disk_overlap_blocks
+        self.data.borrow().disk_overlap_blocks
     }
 }
 

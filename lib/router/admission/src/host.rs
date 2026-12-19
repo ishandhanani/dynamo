@@ -29,6 +29,13 @@ pub use crate::queue::{
     QueueSnapshot, RecheckScope,
 };
 
+/// Request metadata retained by the host alongside the queue's scheduling snapshot.
+pub trait QueuedPayload {
+    fn request_info(&self) -> RequestInfo<'_>;
+    fn enqueued_at(&self) -> Instant;
+    fn deadline(&self) -> Option<Instant>;
+}
+
 mod sealed {
     /// Keeps the host traits implementable only here, so a method can be added to one.
     pub trait Sealed {}

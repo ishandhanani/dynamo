@@ -75,6 +75,12 @@ pub use trace::{SelectionTrace, SelectionTraceRow, SelectionTraceSpec};
 /// One instance may be called from several threads at once, and successive calls may run on
 /// different threads. Keep any state that changes between calls thread-safe.
 pub trait WorkerScorer: Send + Sync {
+    /// Declare worker columns and optional request and router signals.
+    /// Override this instead of required_worker_inputs to opt into additional scopes.
+    fn required_inputs(&self) -> experimental::selection::SelectionInputs {
+        experimental::selection::SelectionInputs::default().worker(self.required_worker_inputs())
+    }
+
     /// Declare the worker-signal groups needed by this scorer.
     fn required_worker_inputs(&self) -> WorkerInputs {
         WorkerInputs::NONE
@@ -103,6 +109,12 @@ pub trait WorkerScorer: Send + Sync {
 /// One instance may be called from several threads at once, and successive calls may run on
 /// different threads. Keep any state that changes between calls thread-safe.
 pub trait WorkerFilter: Send + Sync {
+    /// Declare worker columns and optional request and router signals.
+    /// Override this instead of required_worker_inputs to opt into additional scopes.
+    fn required_inputs(&self) -> experimental::selection::SelectionInputs {
+        experimental::selection::SelectionInputs::default().worker(self.required_worker_inputs())
+    }
+
     /// Declare the worker-signal groups needed by this filter.
     fn required_worker_inputs(&self) -> WorkerInputs {
         WorkerInputs::NONE
@@ -121,6 +133,12 @@ pub trait WorkerFilter: Send + Sync {
 /// One instance may be called from several threads at once, and successive calls may run on
 /// different threads. Keep any state that changes between calls thread-safe.
 pub trait WorkerPicker: Send + Sync {
+    /// Declare worker columns and optional request and router signals.
+    /// Override this instead of required_worker_inputs to opt into additional scopes.
+    fn required_inputs(&self) -> experimental::selection::SelectionInputs {
+        experimental::selection::SelectionInputs::default().worker(self.required_worker_inputs())
+    }
+
     /// Declare the optional worker-signal columns needed by this picker.
     fn required_worker_inputs(&self) -> WorkerInputs {
         WorkerInputs::NONE

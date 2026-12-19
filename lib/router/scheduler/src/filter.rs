@@ -335,6 +335,41 @@ impl<'a> RoutingEligibility<'a> {
         false
     }
 
+    /// Pull traversal for plugin iterators. Restrict a pin or affinity before walking DP ranks.
+    pub(crate) fn eligible_rank_ids<'w, C: WorkerConfigLike>(
+        &'w self,
+        workers: &'w HashMap<WorkerId, C>,
+    ) -> Box<dyn Iterator<Item = WorkerWithDpRank> + 'w> {
+        let exact = self.pinned_worker.or_else(|| {
+            let target = self.affinity_target?;
+            Some(WorkerWithDpRank::new(target.worker_id, target.dp_rank?))
+        });
+        if let Some(id) = exact {
+            return Box::new(
+                self.validate_worker_rank(workers, id)
+                    .ok()
+                    .map(|_| id)
+                    .into_iter(),
+            );
+        }
+        if let Some(target) = self.affinity_target {
+            let id = target.worker_id;
+            return Box::new(
+                workers
+                    .get(&id)
+                    .filter(|&cfg| self.allows_worker(id, cfg))
+                    .into_iter()
+                    .flat_map(move |cfg| worker_ranks(id, cfg)),
+            );
+        }
+        Box::new(
+            workers
+                .iter()
+                .filter(move |&(&id, cfg)| self.allows_worker(id, cfg))
+                .flat_map(|(&id, cfg)| worker_ranks(id, cfg)),
+        )
+    }
+
     /// `any_eligible_worker_rank` over the listed workers only.
     fn any_listed_worker_rank<'i, C, F>(
         &self,
@@ -418,9 +453,16 @@ where
     C: WorkerConfigLike,
     F: FnMut(WorkerWithDpRank, &C) -> bool,
 {
-    let dp_start = config.data_parallel_start_rank();
-    let dp_end = dp_start + config.data_parallel_size();
-    (dp_start..dp_end).any(|dp_rank| predicate(WorkerWithDpRank::new(worker_id, dp_rank), config))
+    worker_ranks(worker_id, config).any(|rank| predicate(rank, config))
+}
+
+#[inline]
+fn worker_ranks(
+    worker_id: WorkerId,
+    config: &impl WorkerConfigLike,
+) -> impl Iterator<Item = WorkerWithDpRank> {
+    let start = config.data_parallel_start_rank();
+    (start..start + config.data_parallel_size()).map(move |dp| WorkerWithDpRank::new(worker_id, dp))
 }
 
 pub(super) fn worker_config_for_rank<C: WorkerConfigLike>(
@@ -729,6 +771,10 @@ mod tests {
         let mut ranks = Vec::new();
 
         eligibility.for_each_eligible_worker_rank(&workers, |worker, _| ranks.push(worker));
+        assert_eq!(
+            eligibility.eligible_rank_ids(&workers).collect::<Vec<_>>(),
+            ranks
+        );
 
         assert_eq!(
             ranks,
@@ -769,6 +815,10 @@ mod tests {
         let mut ranks = Vec::new();
 
         eligibility.for_each_eligible_worker_rank(&workers, |worker, _| ranks.push(worker));
+        assert_eq!(
+            eligibility.eligible_rank_ids(&workers).collect::<Vec<_>>(),
+            ranks
+        );
         ranks.sort_by_key(|worker| (worker.worker_id, worker.dp_rank));
 
         assert_eq!(
@@ -857,6 +907,10 @@ mod tests {
         let mut ranks = Vec::new();
 
         eligibility.for_each_eligible_worker_rank(&workers, |worker, _| ranks.push(worker));
+        assert_eq!(
+            eligibility.eligible_rank_ids(&workers).collect::<Vec<_>>(),
+            ranks
+        );
 
         assert_eq!(
             ranks,
@@ -873,8 +927,22 @@ mod tests {
         let mut ranks = Vec::new();
 
         eligibility.for_each_eligible_worker_rank(&workers, |worker, _| ranks.push(worker));
+        assert_eq!(
+            eligibility.eligible_rank_ids(&workers).collect::<Vec<_>>(),
+            ranks
+        );
 
         assert_eq!(ranks, vec![WorkerWithDpRank::new(7, 3)]);
+    }
+
+    #[test]
+    fn conflicting_affinity_and_pin_cannot_expose_a_rank() {
+        let workers = workers();
+        let constraints = RoutingConstraints::default();
+        let eligibility =
+            RoutingEligibility::new(None, None, Some(WorkerWithDpRank::new(7, 3)), &constraints)
+                .with_affinity_target(WorkerAffinityTarget::new(7, Some(2)));
+        assert!(eligibility.eligible_rank_ids(&workers).next().is_none());
     }
 
     #[test]
@@ -886,6 +954,10 @@ mod tests {
         let mut ranks = Vec::new();
 
         eligibility.for_each_eligible_worker_rank(&workers, |worker, _| ranks.push(worker));
+        assert_eq!(
+            eligibility.eligible_rank_ids(&workers).collect::<Vec<_>>(),
+            ranks
+        );
 
         assert!(ranks.is_empty());
     }

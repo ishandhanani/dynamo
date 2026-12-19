@@ -29,6 +29,9 @@ use dynamo_scheduler::{DefaultWorkerSelector, WorkerSelectionInput, WorkerSelect
 use dynamo_scheduler::{RoutingConstraints, WorkerConfigLike};
 use dynamo_slot_tracker::WorkerLoadProjection;
 use dynamo_worker_selection::experimental::resident_blocks::{RESIDENT_BLOCKS, ResidentBlocks};
+use dynamo_worker_selection::experimental::selection::{
+    RouterInputs, SelectionInputView, SelectionInputs, SelectionProgram,
+};
 use dynamo_worker_selection::host::{CallerHints, SelectionConfigHostExt};
 use dynamo_worker_selection::{
     SelectionConfig, WorkerCandidate, WorkerCandidates, WorkerFilter, WorkerInputView,
@@ -93,6 +96,53 @@ impl WorkerFilter for CapacityFilter {
 
 struct BenchScorer;
 
+/// Run the same full-scan score and minimum as the staged baseline.
+impl SelectionProgram for BenchScorer {
+    fn required_inputs(&self) -> SelectionInputs {
+        SelectionInputs::default().worker(self.required_worker_inputs())
+    }
+    fn select(
+        &mut self,
+        inputs: SelectionInputView<'_>,
+    ) -> Result<Option<WorkerWithDpRank>, WorkerSelectionPolicyError> {
+        let request = inputs.request();
+        let mut best = None;
+        let mut min = f64::INFINITY;
+        for worker in inputs.workers() {
+            let cache = worker
+                .cache()
+                .ok_or_else(|| WorkerSelectionPolicyError::failed("cache input unavailable"))?;
+            let load = worker
+                .load()
+                .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
+            let cost = bench_cost(
+                request,
+                cache.device_overlap_blocks(),
+                &load,
+                worker.preferred_taint_multiplier(),
+            );
+            if cost < min {
+                min = cost;
+                best = Some(worker.worker());
+            }
+        }
+        Ok(best)
+    }
+}
+
+fn bench_cost(
+    request: &WorkerSelectionRequest<'_>,
+    overlap: f64,
+    load: &dynamo_worker_selection::WorkerLoadInput,
+    preference: Option<f64>,
+) -> f64 {
+    let uncached_blocks = (request.request_blocks() as f64 - overlap).max(0.0);
+    let load_blocks = load.active_prefill_tokens() as f64 / request.block_size() as f64
+        + load.decode_cost_blocks()
+        + load.active_requests() as f64;
+    (uncached_blocks + load_blocks) * preference.unwrap_or(1.0)
+}
+
 impl WorkerScorer for BenchScorer {
     fn required_worker_inputs(&self) -> WorkerInputs {
         WorkerInputs::CACHE | WorkerInputs::LOAD | WorkerInputs::PREFERRED_TAINT
@@ -111,13 +161,12 @@ impl WorkerScorer for BenchScorer {
             let load = candidate
                 .load()
                 .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
-            let uncached_blocks =
-                (request.request_blocks() as f64 - cache.device_overlap_blocks()).max(0.0);
-            let load_blocks = load.active_prefill_tokens() as f64 / request.block_size() as f64
-                + load.decode_cost_blocks()
-                + load.active_requests() as f64;
-            *cost = (uncached_blocks + load_blocks)
-                * candidate.preferred_taint_multiplier().unwrap_or(1.0);
+            *cost = bench_cost(
+                request,
+                cache.device_overlap_blocks(),
+                load,
+                candidate.preferred_taint_multiplier(),
+            );
         }
         Ok(())
     }
@@ -365,6 +414,21 @@ fn custom_worker_selection(c: &mut Criterion) {
     group.sample_size(50);
     group.throughput(Throughput::Elements(WORKER_COUNT as u64));
 
+    let program = WorkerSelectionPolicy::from_program("prefill", BenchScorer).unwrap();
+    group.bench_function("program_full_scan", |b| {
+        b.iter(|| {
+            black_box(
+                program
+                    .select_worker(WorkerSelectionInput::configured(
+                        black_box(&workers),
+                        black_box(&request),
+                        request.eligibility(),
+                        black_box(16),
+                    ))
+                    .unwrap(),
+            )
+        })
+    });
     group.bench_function("custom_no_filter", |b| {
         b.iter(|| {
             black_box(
@@ -754,8 +818,125 @@ fn worker_projection_active_prompts(c: &mut Criterion) {
     group.finish();
 }
 
+/// Uncontended reads on one rank. Each request shares 64 blocks and owns 64 more.
+fn slot_reads(c: &mut Criterion) {
+    use dynamo_slot_tracker::{ActiveSequencesMultiWorker, NoopSequencePublisher, SequenceRequest};
+
+    let mut group = c.benchmark_group("slot_reads");
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.sample_size(40);
+    let worker = WorkerWithDpRank::from_worker_id(1);
+    let prompt = |id: u64| (0..64).chain(64 * id..64 * id + 64).collect::<Vec<_>>();
+    for count in [8, 128] {
+        let slots = ActiveSequencesMultiWorker::new(
+            NoopSequencePublisher,
+            16,
+            HashMap::from([(1, (0, 1))]),
+            false,
+            0,
+            "bench",
+        );
+        for id in 1..=count {
+            slots
+                .add_request(
+                    SequenceRequest {
+                        request_id: id.to_string(),
+                        token_sequence: Some(prompt(id)),
+                        track_prefill_tokens: false,
+                        expected_output_tokens: None,
+                        prefill_load_hint: None,
+                        worker,
+                    },
+                    tokio::time::Instant::now(),
+                )
+                .unwrap();
+        }
+        let query = prompt(count + 1);
+        let reader = slots.slot_reader();
+        assert_eq!(reader.additional_active_blocks(worker, &query), Some(64));
+        assert_eq!(
+            reader.slot_snapshot(worker).unwrap().sequences.len(),
+            count as usize
+        );
+        group.bench_function(BenchmarkId::new("additional_active_blocks", count), |b| {
+            b.iter(|| {
+                black_box(
+                    reader
+                        .additional_active_blocks(worker, black_box(&query))
+                        .unwrap(),
+                )
+            })
+        });
+        group.bench_function(BenchmarkId::new("inflight_request", count), |b| {
+            b.iter(|| black_box(reader.inflight_request(worker, black_box("1")).unwrap()))
+        });
+        group.bench_function(BenchmarkId::new("slot_snapshot", count), |b| {
+            b.iter(|| black_box(reader.slot_snapshot(worker).unwrap()))
+        });
+    }
+    group.finish();
+}
+
+/// Measure a selection with already computed results, including eligibility and pick validation.
+fn indexer_reads(c: &mut Criterion) {
+    struct IndexPick(Option<WorkerWithDpRank>);
+    impl SelectionProgram for IndexPick {
+        fn required_inputs(&self) -> SelectionInputs {
+            SelectionInputs::default().router(RouterInputs::OVERLAP_SCORES)
+        }
+        fn select(
+            &mut self,
+            inputs: SelectionInputView<'_>,
+        ) -> Result<Option<WorkerWithDpRank>, WorkerSelectionPolicyError> {
+            let index = inputs.router().indexer().unwrap();
+            Ok(match self.0 {
+                Some(rank) => index.get(rank).map(|hits| {
+                    black_box(hits);
+                    rank
+                }),
+                None => index
+                    .device()
+                    .max_by_key(|&(_, blocks)| blocks)
+                    .map(|(rank, _)| rank),
+            })
+        }
+    }
+    let (workers, mut request) = fixture(10_000);
+    for id in 1..=64 {
+        request
+            .overlap
+            .tier_overlap_blocks
+            .device
+            .insert(WorkerWithDpRank::from_worker_id(id), id as usize);
+    }
+    let best = WorkerWithDpRank::from_worker_id(64);
+    let mut group = c.benchmark_group("indexer_reads/10000_ranks_64_matches");
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.sample_size(40);
+    for (name, target) in [("get", Some(best)), ("device_scan", None)] {
+        let policy = WorkerSelectionPolicy::from_program("prefill", IndexPick(target)).unwrap();
+        let select = || {
+            policy
+                .select_worker(WorkerSelectionInput::configured(
+                    black_box(&workers),
+                    black_box(&request),
+                    request.eligibility(),
+                    16,
+                ))
+                .unwrap()
+        };
+        assert_eq!(select().worker, best);
+        group.bench_function(name, |b| b.iter(|| black_box(select())));
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    indexer_reads,
+    slot_reads,
     worker_selection,
     custom_worker_selection,
     unused_preferred_taint_metadata,

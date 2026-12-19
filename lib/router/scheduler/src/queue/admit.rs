@@ -71,39 +71,18 @@ pub(super) fn non_max_overlap_selection<C: WorkerConfigLike>(
     })
 }
 
-/// Highest raw cached-prefix tokens over workers eligible under `eligibility`, starting
-/// from the selector's own maximum. Workers with no overlap contribute zero, so only the
-/// workers present in the tier overlap maps are visited.
-fn best_eligible_raw_cached_tokens<C: WorkerConfigLike>(
-    workers: &HashMap<WorkerId, C>,
-    request: &SchedulingRequest,
-    eligibility: RoutingEligibility<'_>,
-    selector_max: usize,
-    block_size: u32,
-) -> usize {
-    let tiers = &request.overlap.tier_overlap_blocks;
-    tiers
-        .device
-        .keys()
-        .chain(tiers.host_pinned.keys())
-        .chain(tiers.disk.keys())
-        .filter(|&&worker| eligibility.validate_worker_rank(workers, worker).is_ok())
-        .map(|&worker| request.raw_cached_tokens_for(worker, block_size))
-        .fold(selector_max, usize::max)
-}
-
 impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
 > SchedulerQueueActor<P, C, Sel>
 {
-    /// `admitted` selections may carry the installed selection trace; advisory
+    /// Admission decisions may carry the installed selection trace; advisory
     /// probes never do, so they do not pay for capture.
     fn select_worker_for_request(
         &self,
         request: &SchedulingRequest,
-        admitted: bool,
+        admission: Option<&AdmissionContext>,
         prepared: Option<Box<PreparedAdmission>>,
         eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
@@ -122,7 +101,7 @@ impl<
                     available_worker_ids,
                     overloaded_worker_ids,
                 );
-                let trace = if admitted {
+                let trace = if admission.is_some() {
                     self.selection_trace.get().copied()
                 } else {
                     None
@@ -147,6 +126,14 @@ impl<
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
                         .with_pool_snapshot(pool_snapshot.as_deref())
+                        .with_queue(&dynamo_worker_selection::host::QueueContext {
+                            pending: &self.pending,
+                            slots: self.slots.slot_reader(),
+                            deadline: admission.and_then(|ctx| ctx.due_at).map(Instant::into_std),
+                            policy_class: admission
+                                .map(|ctx| self.profile.class(ctx.class_index).name.as_str()),
+                            advisory: admission.is_none(),
+                        })
                         .with_decode_progress(Some(&progress)),
                         prepared,
                         trace,
@@ -182,13 +169,14 @@ impl<
                             if let Some(max_raw_cached_tokens) =
                                 &mut selection.max_raw_cached_tokens
                             {
-                                *max_raw_cached_tokens = best_eligible_raw_cached_tokens(
-                                    workers,
-                                    request,
-                                    unconstrained,
-                                    *max_raw_cached_tokens,
-                                    self.block_size,
-                                );
+                                *max_raw_cached_tokens =
+                                    crate::selector::best_eligible_raw_cached_tokens(
+                                        workers,
+                                        request,
+                                        unconstrained,
+                                        *max_raw_cached_tokens,
+                                        self.block_size,
+                                    );
                             }
                             unconstrained
                         } else {
@@ -245,7 +233,7 @@ impl<
     ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
         self.with_projected_loads(request, decay_now, None, |actor, request, _| {
             let selected =
-                actor.select_worker_for_request(request, false, None, eligibility_refresh)?;
+                actor.select_worker_for_request(request, None, None, eligibility_refresh)?;
             Ok(AdvisorySchedulingResponse {
                 selected_worker_load: selected.selected_worker_load,
                 response: selected.into_response(request),
@@ -289,7 +277,7 @@ impl<
         }
         let mut selected = match self.select_worker_for_request(
             request,
-            true,
+            Some(&context),
             prepared,
             context.eligibility_refresh.as_ref(),
         ) {

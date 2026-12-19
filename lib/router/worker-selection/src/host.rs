@@ -102,7 +102,7 @@ pub trait WorkerSelectionRequestHostExt<'a>: sealed::Sealed + Sized {
     fn with_decode_progress(self, progress: Option<&'a DecodeProgressSource<'a>>) -> Self;
 
     /// Lend a DataLayer [`PoolSnapshot`](dynamo_router_data_layer::PoolSnapshot) to components
-    /// declaring `WorkerInputs::WORKER_METRICS`.
+    /// declaring `WorkerInputs::WORKER_METRICS` or `RouterInputs::POOL_STATE`.
     fn with_pool_snapshot(
         self,
         pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
@@ -227,4 +227,35 @@ pub fn worker_copy_input(source_prefix_blocks: Option<u32>) -> WorkerCopyInput {
     WorkerCopyInput {
         source_prefix_blocks,
     }
+}
+
+/// Scheduler facts borrowed only during a selection. Other hosts can omit them.
+#[derive(Default)]
+pub struct SelectionSignals<'a> {
+    pub sequence_hashes: Option<&'a [u64]>,
+    pub policy_class: Option<&'a str>,
+    pub tracked: Option<bool>,
+    pub queue: Option<&'a QueueContext<'a>>,
+    pub tiers: Option<&'a dynamo_kv_indexer::host::TierOverlapBlocks>,
+}
+
+pub type QueueEntries<'a> =
+    Box<dyn Iterator<Item = crate::experimental::selection::QueuedRequest<'a>> + 'a>;
+
+/// Read-only admission queue for a single selection callback.
+pub trait AdmissionReader {
+    /// Number of parked requests across all classes and lanes. No iteration.
+    fn pending_count(&self) -> usize;
+    /// Borrow parked requests in unspecified order. The iterator is boxed once per walk.
+    fn iter(&self) -> QueueEntries<'_>;
+}
+
+/// Facts available only while the scheduler actor runs selection.
+pub struct QueueContext<'a> {
+    pub pending: crate::experimental::selection::QueueView<'a>,
+    // The actor lends read-only tables independently of the queue iterator.
+    pub slots: dynamo_slot_tracker::host::SlotReader<'a>,
+    pub deadline: Option<std::time::Instant>,
+    pub policy_class: Option<&'a str>,
+    pub advisory: bool,
 }

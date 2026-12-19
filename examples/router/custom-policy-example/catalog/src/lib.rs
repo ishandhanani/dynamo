@@ -9,6 +9,7 @@ use dynamo_kv_router::plugins::worker_selection::*;
 pub fn register(
     registry: &mut RouterPluginRegistry,
 ) -> Result<(), WorkerSelectionPolicyRegistryError> {
+    prefix_shortlist_policy::register(registry)?;
     soft_pin_repin_policy::register(registry)?;
     simple_filter_score_pick_policy::register(registry)?;
     disagg_filter_score_pick_policy::register(registry)?;
@@ -24,6 +25,10 @@ mod tests {
     fn registers_all_policies() {
         let mut registry = RouterPluginRegistry::default();
         register(&mut registry).unwrap();
+        assert!(matches!(
+            prefix_shortlist_policy::register(&mut registry),
+            Err(WorkerSelectionPolicyRegistryError::Duplicate { name }) if name == "prefix-shortlist"
+        ));
 
         assert!(matches!(
             soft_pin_repin_policy::register(&mut registry),
